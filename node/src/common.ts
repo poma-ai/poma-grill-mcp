@@ -418,7 +418,7 @@ export function interpretTooManyJobs(
   if (retryAfterSeconds <= 0) retryAfterSeconds = 5;
   // Server text only from the body's own error/message field: a proxy page or
   // plaintext body is not echoed.
-  const detail = sanitizeEcho(serverMessage ?? "");
+  const detail = typeof serverMessage === "string" ? sanitizeEcho(serverMessage) : "";
   const server = detail !== "" ? ` Server: ${detail}` : "";
 
   const message =

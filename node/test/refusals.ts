@@ -229,6 +229,15 @@ async function main(): Promise<void> {
     handler = () => ({ status: 429, body: `{"reason":"too_many_jobs","error":"Accounts can have 1000 active jobs."}` });
     const e2 = String(sc(await grillIngest({ token: "tok", file_path: file }, ctx)).error);
     check("real too_many_jobs keeps its server text", e2.includes("1000 active jobs"), e2);
+    for (const body of [`{"error":{"code":429,"message":"slow down"}}`, `{"error":123}`, `{"message":["a"]}`, `{"reason":"too_many_jobs","error":{"x":1}}`]) {
+      handler = () => ({ status: 429, body });
+      const r = sc(await grillIngest({ token: "tok", file_path: file }, ctx));
+      check(`non-string error field does not throw: ${body}`, r.code === "too_many_jobs" && r.retryable === true && !String(r.error).includes("Server:"), String(r.error));
+    }
+    let n = 0;
+    handler = () => (++n === 1 ? { status: 201, body: `{"job_id":"j1"}` } : { status: 429, body: `{"error":{"message":"x"}}` });
+    const b = sc(await grillIngestBatch({ token: "tok", file_paths: [file, file], concurrency: 1 }, ctx));
+    check("batch keeps j1 when a later item has a nested error body", b.submitted_count === 1 && b.quota_exceeded_count === 1, JSON.stringify(b).slice(0, 200));
   }
 
   // ---- legacy 402 and orga_access_unavailable ---------------------------
