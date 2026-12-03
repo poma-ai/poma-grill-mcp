@@ -16,10 +16,13 @@ import (
 
 // jobStatusFull is the full SSE event payload from the status server, including fields the client library does not expose.
 type jobStatusFull struct {
-	IsTerminal bool             `json:"is_terminal"`
-	Status     string           `json:"status"`
-	Error      string           `json:"error,omitempty"`
-	Grill      *jobGrillOutcome `json:"grill,omitempty"`
+	IsTerminal bool   `json:"is_terminal"`
+	Status     string `json:"status"`
+	Error      string `json:"error,omitempty"`
+	// detailFairUse is set when the raw `detail` value (any shape) carries the
+	// fair-use pause marker. The detail text itself is never kept or echoed.
+	detailFairUse bool
+	Grill         *jobGrillOutcome `json:"grill,omitempty"`
 }
 
 // jobGrillOutcome is the optional `grill` object the gateway attaches to a job
@@ -51,13 +54,15 @@ func (s *jobStatusFull) UnmarshalJSON(b []byte) error {
 	type alias jobStatusFull
 	var raw struct {
 		alias
-		Grill json.RawMessage `json:"grill"`
+		Grill  json.RawMessage `json:"grill"`
+		Detail json.RawMessage `json:"detail"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
 	}
 	*s = jobStatusFull(raw.alias)
 	s.Grill = parseGrillOutcome(raw.Grill)
+	s.detailFairUse = strings.Contains(strings.ToLower(string(raw.Detail)), fairUseMarker)
 	return nil
 }
 

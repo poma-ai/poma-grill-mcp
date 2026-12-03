@@ -119,7 +119,7 @@ For batch, `concurrency` defaults to 5 and caps at 10. Use `1` on free-tier acco
 ## Errors
 
 Every error carries a machine-readable `code`. Branch on the code, never on the prose
-message. Retry only when `retryable` is true, and only after `retry_after_seconds`.
+message. Retry only when `retryable` is true, and only after `retry_after_seconds`. `code: "fair_use_ingest_stopped"` is a different pause from `too_many_jobs`: ingest is stopped by fair use, so waiting on running jobs does not help. Tell the user and retry later.
 Full table: [references/errors.md](references/errors.md).
 
 ## Re-ingesting a file

@@ -168,10 +168,10 @@ func TestInterpretAuthError(t *testing.T) {
 			wantCode:      CodeAuthExpired,
 		},
 		{
-			name:          "402 status branch preserved",
+			name:          "402 without a reason is generic, not credits",
 			statusCode:    http.StatusPaymentRequired,
 			body:          "",
-			wantMsgSubstr: "credits exceeded (HTTP 402)",
+			wantMsgSubstr: "payment required (HTTP 402, reason: none given)",
 			wantCode:      CodePaymentRequired,
 		},
 		{

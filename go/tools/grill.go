@@ -30,25 +30,25 @@ var projectIDSchema = &jsonschema.Schema{
 // branch on `code` instead of string-matching the prose `error`.
 var errorCodeSchema = &jsonschema.Schema{
 	Type:        "string",
-	Description: "Stable machine-readable error classification, present only on errors. One of: missing_token, invalid_input, auth_expired, payment_required, project_protected, forbidden, too_many_jobs, upstream_error, transport_error, parse_error, job_failed, stream_error. Branch on this — never on the prose error string.",
+	Description: "Stable machine-readable error classification, present only on errors. One of: missing_token, invalid_input, auth_expired, payment_required (credits exhausted, subscription ended, or an unrecognised billing refusal), storage_cap_exceeded (storage or file allowance reached), orga_subscription_required, project_protected, forbidden, too_many_jobs, fair_use_ingest_stopped, fair_use_search_throttled, upstream_error, transport_error, parse_error, job_failed, stream_error. Branch on this — never on the prose error string.",
 }
 
 // retryableSchema documents the retryable boolean shared across output schemas.
 var retryableSchema = &jsonschema.Schema{
 	Type:        "boolean",
-	Description: "True only for transient errors safe to retry: too_many_jobs, transport_error, stream_error, and 5xx upstream_error. When true, wait retry_after_seconds (if present) then retry the SAME call. Every other code is terminal — do NOT retry; fix the cause or abort.",
+	Description: "True only for transient errors safe to retry: too_many_jobs, fair_use_ingest_stopped, fair_use_search_throttled, transport_error, stream_error, and upstream_error for 5xx (and for an unrecognised 429). When true, wait retry_after_seconds (if present) then retry the SAME call. Every other code is terminal — do NOT retry; fix the cause or abort.",
 }
 
 // retryAfterSchema documents the retry_after_seconds hint shared across output schemas.
 var retryAfterSchema = &jsonschema.Schema{
 	Type:        "integer",
-	Description: "Suggested seconds to wait before retrying when retryable is true (set for too_many_jobs backpressure).",
+	Description: "Suggested seconds to wait before retrying when retryable is true (set for too_many_jobs, fair_use_* and 503 refusals).",
 }
 
 // errorHandlingGuidance is appended to every error-returning tool's description
 // so the calling LLM branches on the machine-readable `code`/`retryable` fields
 // rather than string-matching the prose `error`.
-const errorHandlingGuidance = " On any error, `code` classifies it. Only retry when `retryable` is true (`too_many_jobs`, transient `transport_error`/`stream_error`/5xx `upstream_error`) after `retry_after_seconds`. Terminal codes (`auth_expired`, `payment_required`, `forbidden`, `project_protected`, `invalid_input`, `parse_error`, `job_failed`) must NOT be retried — fix the cause or abort."
+const errorHandlingGuidance = " On any error, `code` classifies it. Only retry when `retryable` is true (`too_many_jobs`, `fair_use_ingest_stopped`, `fair_use_search_throttled`, transient `transport_error`/`stream_error`, retryable `upstream_error` such as 5xx or an unrecognised 429) after `retry_after_seconds`. Terminal codes (`auth_expired`, `payment_required`, `storage_cap_exceeded`, `orga_subscription_required`, `forbidden`, `project_protected`, `invalid_input`, `parse_error`, `job_failed`) must NOT be retried — fix the cause or abort. `payment_required` means credits are exhausted or the project payer's subscription ended, or an unrecognised billing refusal (read the message); `storage_cap_exceeded` means delete documents, use a larger plan, or subscribe if no subscription covers the project (credits do not help); `fair_use_ingest_stopped` is not job capacity, so polling jobs does not help: tell the user and retry later; `fair_use_search_throttled` is a throttle, not a failure: the tool retries inline only when `retry_after_seconds` is 10 or less, otherwise it returns the throttle at once and you retry after `retry_after_seconds`."
 
 var grillIngestInputSchema = &jsonschema.Schema{
 	Type: "object",
@@ -126,7 +126,7 @@ var grillIngestTool = &mcp.Tool{
 		DestructiveHint: boolPtr(false),
 		OpenWorldHint:   boolPtr(true),
 	},
-	Description:  "Ingest a file into POMA Grill (context engine). Provide exactly one of file_path (large/local), file_base64 (small), or url (the server fetches it). Returns job_id. Once done, doc_id equals job_id for grill_search — except when grill_jobs_status reports a `grill` object for the job, in which case grill.doc_id is the document to filter on (it differs from job_id on a dedup hit). The response includes a `scope` object identifying which project the document was ingested into — ALWAYS tell the user the project (scope.project_name / scope.hint). Backpressure: if the response has retryable=true (too_many_jobs — account at concurrent-job capacity), the document was NOT ingested; wait retry_after_seconds and retry the SAME call, and pause new ingests until capacity frees rather than retrying in a tight loop." + attributesReuseGuidance + errorHandlingGuidance,
+	Description:  "Ingest a file into POMA Grill (context engine). Provide exactly one of file_path (large/local), file_base64 (small), or url (the server fetches it). Returns job_id. Once done, doc_id equals job_id for grill_search — except when grill_jobs_status reports a `grill` object for the job, in which case grill.doc_id is the document to filter on (it differs from job_id on a dedup hit). The response includes a `scope` object identifying which project the document was ingested into — ALWAYS tell the user the project (scope.project_name / scope.hint). Backpressure: if code is too_many_jobs (account at concurrent-job capacity, retryable=true), the document was NOT ingested; wait retry_after_seconds and retry the SAME call, and pause new ingests until capacity frees rather than retrying in a tight loop. If code is fair_use_ingest_stopped (retryable=true), ingest is paused by fair use, not job capacity: the document was NOT ingested, tell the user and retry the same call no sooner than retry_after_seconds. If code is upstream_error with retryable=true, read the error text: when it says HTTP 503 the outcome is unknown (the document may already be indexed if the response was lost after acceptance): check the ORIGINAL project with the same credentials via grill_docs_list, and if you can confirm a matching document there use it and do not ingest again; only if it is absent or you cannot tell, retry after the full retry_after_seconds (re-ingesting is safe because it dedups, but a dedup hit can still use conversion credits); when it says HTTP 429 (an unrecognised reason) the document was NOT ingested: wait retry_after_seconds and retry the same call." + attributesReuseGuidance + errorHandlingGuidance,
 	InputSchema:  grillIngestInputSchema,
 	OutputSchema: grillIngestOutputSchema,
 }
@@ -138,7 +138,7 @@ var grillIngestSyncTool = &mcp.Tool{
 		DestructiveHint: boolPtr(false),
 		OpenWorldHint:   boolPtr(true),
 	},
-	Description:  "Ingest a file into POMA Grill; waits until terminal state. Provide exactly one of file_path (large/local), file_base64 (small), or url (the server fetches it). Returns job_id and status events. When the final status carries a `grill` object, ALWAYS use grill.doc_id as doc_filter rather than job_id — the two differ on a dedup hit. grill.deduplicated=true means the same file bytes were already indexed under the same conversion build, so nothing new was stored; grill.replaced_doc_ids lists documents evicted in favour of this job. The response includes a `scope` object identifying which project the document was ingested into — ALWAYS tell the user the project (scope.project_name / scope.hint). Backpressure: if the response has retryable=true (too_many_jobs — account at concurrent-job capacity), the document was NOT ingested; wait retry_after_seconds and retry the SAME call, and pause new ingests until capacity frees." + attributesReuseGuidance + errorHandlingGuidance,
+	Description:  "Ingest a file into POMA Grill; waits until terminal state. Provide exactly one of file_path (large/local), file_base64 (small), or url (the server fetches it). Returns job_id and status events. When the final status carries a `grill` object, ALWAYS use grill.doc_id as doc_filter rather than job_id — the two differ on a dedup hit. grill.deduplicated=true means the same file bytes were already indexed under the same conversion build, so nothing new was stored; grill.replaced_doc_ids lists documents evicted in favour of this job. The response includes a `scope` object identifying which project the document was ingested into — ALWAYS tell the user the project (scope.project_name / scope.hint). Backpressure: if code is too_many_jobs (account at concurrent-job capacity, retryable=true), the document was NOT ingested; wait retry_after_seconds and retry the SAME call, and pause new ingests until capacity frees. If code is fair_use_ingest_stopped (retryable=true), ingest is paused by fair use, not job capacity: the document was NOT ingested, tell the user and retry the same call no sooner than retry_after_seconds. If code is upstream_error with retryable=true, read the error text: when it says HTTP 503 the outcome is unknown (the document may already be indexed if the response was lost after acceptance): check the ORIGINAL project with the same credentials via grill_docs_list, and if you can confirm a matching document there use it and do not ingest again; only if it is absent or you cannot tell, retry after the full retry_after_seconds (re-ingesting is safe because it dedups, but a dedup hit can still use conversion credits); when it says HTTP 429 (an unrecognised reason) the document was NOT ingested: wait retry_after_seconds and retry the same call." + attributesReuseGuidance + errorHandlingGuidance,
 	InputSchema:  grillIngestInputSchema,
 	OutputSchema: grillIngestOutputSchema,
 }
@@ -217,8 +217,8 @@ func grillIngestWithWait(ctx context.Context, req *mcp.CallToolRequest, input Gr
 	if authErr, authCode := interpretAuthError(ctx, input.Token, st, body, "grill ingest"); authErr != "" {
 		return errResult(), GrillIngestOutput{GrillError: errOut(authCode, "%s", authErr)}, nil
 	}
-	if throttle, retryAfter, ok := interpretTooManyJobs(st, body); ok {
-		return errResult(), GrillIngestOutput{GrillError: GrillError{Error: throttle, Code: CodeTooManyJobs, Retryable: isRetryableCode(CodeTooManyJobs, 0), RetryAfterSeconds: retryAfter}}, nil
+	if ge, ok := classifyIngestRefusal(st, body, "grill ingest"); ok {
+		return errResult(), GrillIngestOutput{GrillError: ge}, nil
 	}
 	if conflict, ok := interpretProjectConflict(st, body, "grill ingest"); ok {
 		return errResult(), GrillIngestOutput{GrillError: errOut(CodeInvalidInput, "%s", conflict)}, nil
@@ -254,10 +254,7 @@ func grillIngestWithWait(ctx context.Context, req *mcp.CallToolRequest, input Gr
 	if len(events) > 0 {
 		last := events[len(events)-1]
 		if last.Status == "failed" {
-			msg := "job failed"
-			if last.Error != "" {
-				msg = "job failed: " + last.Error
-			}
+			msg := jobFailureMessage(&last)
 			slog.Error("grill ingest job failed", "job_id", j.JobID)
 			return errResult(), GrillIngestOutput{JobID: j.JobID, Events: events, GrillError: errOut(CodeJobFailed, "%s", msg)}, nil
 		}
@@ -327,10 +324,7 @@ func GrillIngestResume(ctx context.Context, req *mcp.CallToolRequest, input Gril
 	if len(events) > 0 {
 		last := events[len(events)-1]
 		if last.Status == "failed" {
-			msg := "job failed"
-			if last.Error != "" {
-				msg = "job failed: " + last.Error
-			}
+			msg := jobFailureMessage(&last)
 			slog.Error("grill ingest resume job failed", "job_id", input.JobID)
 			return errResult(), GrillIngestOutput{JobID: input.JobID, Events: events, GrillError: errOut(CodeJobFailed, "%s", msg)}, nil
 		}
@@ -455,24 +449,41 @@ func GrillSearch(ctx context.Context, _ *mcp.CallToolRequest, input GrillSearchI
 	var st int
 	var err error
 
-	// Route to searchInDoc when doc_filter is set, plain search otherwise.
-	if input.DocFilter != "" {
-		respBody, st, err = grillSearchInDoc(c, grillSearchInDocRequest{
-			Query:            input.Query,
-			DocFilter:        input.DocFilter,
-			ExcludeDocIDs:    input.ExcludeDocIDs,
-			AttributeFilters: input.AttributeFilters,
-			ReturnAssets:     input.ReturnAssets,
-			ReturnPageImages: input.ReturnPageImages,
-		}, projectID)
-	} else {
-		respBody, st, err = grillSearch(c, grillSearchRequest{
-			Query:            input.Query,
-			ExcludeDocIDs:    input.ExcludeDocIDs,
-			AttributeFilters: input.AttributeFilters,
-			ReturnAssets:     input.ReturnAssets,
-			ReturnPageImages: input.ReturnPageImages,
-		}, projectID)
+	// Route to searchInDoc when doc_filter is set, plain search otherwise. A
+	// fair-use throttle with a short hint is retried (bounded) before it is reported.
+	for attempt := 0; ; attempt++ {
+		if input.DocFilter != "" {
+			respBody, st, err = grillSearchInDoc(c, grillSearchInDocRequest{
+				Query:            input.Query,
+				DocFilter:        input.DocFilter,
+				ExcludeDocIDs:    input.ExcludeDocIDs,
+				AttributeFilters: input.AttributeFilters,
+				ReturnAssets:     input.ReturnAssets,
+				ReturnPageImages: input.ReturnPageImages,
+			}, projectID)
+		} else {
+			respBody, st, err = grillSearch(c, grillSearchRequest{
+				Query:            input.Query,
+				ExcludeDocIDs:    input.ExcludeDocIDs,
+				AttributeFilters: input.AttributeFilters,
+				ReturnAssets:     input.ReturnAssets,
+				ReturnPageImages: input.ReturnPageImages,
+			}, projectID)
+		}
+		// Retry inline only when the server's hint fits the inline cap, and wait
+		// exactly that long: a retry inside the hinted window is wasted. A longer
+		// hint is returned to the caller at once with the full delay. interpretFairUse
+		// already turns an absent or non-positive hint into defaultRetryAfter, and
+		// seconds are compared before any Duration conversion (no overflow).
+		if ge, ok := interpretFairUse(st, respBody, "grill search"); err == nil && ok && attempt < searchThrottleRetries &&
+			ge.RetryAfterSeconds <= int(searchThrottleMaxWait/time.Second) {
+			wait := time.Duration(ge.RetryAfterSeconds) * time.Second
+			slog.Info("index4ai search throttled, retrying", "attempt", attempt+1, "wait", wait)
+			if throttleSleep(ctx, wait) {
+				continue
+			}
+		}
+		break
 	}
 	if err != nil {
 		// Network/client error reaching the Grill API — transient, retryable.
@@ -480,6 +491,12 @@ func GrillSearch(ctx context.Context, _ *mcp.CallToolRequest, input GrillSearchI
 	}
 	if authErr, authCode := interpretAuthError(ctx, input.Token, st, respBody, "grill search"); authErr != "" {
 		return errResult(), GrillSearchOutput{GrillError: errOut(authCode, "%s", authErr)}, nil
+	}
+	if ge, ok := interpretFairUse(st, respBody, "grill search"); ok {
+		return errResult(), GrillSearchOutput{GrillError: ge}, nil
+	}
+	if ge, ok := interpretUnknownTooManyRequests(st, respBody, "grill search"); ok {
+		return errResult(), GrillSearchOutput{GrillError: ge}, nil
 	}
 	if conflict, ok := interpretProjectConflict(st, respBody, "grill search"); ok {
 		return errResult(), GrillSearchOutput{GrillError: errOut(CodeInvalidInput, "%s", conflict)}, nil
@@ -1006,7 +1023,7 @@ var grillIngestBatchTool = &mcp.Tool{
 		DestructiveHint: boolPtr(false),
 		OpenWorldHint:   boolPtr(true),
 	},
-	Description:  "Ingest multiple files into POMA Grill with controlled upload concurrency (default 5, max 10). Accepts up to 50 file paths. Returns job_ids immediately after uploads complete — does not wait for server-side processing; progress is reported by grill_jobs_status. The response includes a `scope` object identifying which project the documents were ingested into — ALWAYS tell the user the project (scope.project_name / scope.hint). Free-tier accounts should set concurrency to 1. When the account is at its concurrent-job capacity the API returns HTTP 429 too_many_jobs; those files come back with quota_exceed=true (counted in quota_exceeded_count) — they were NOT ingested. Retry only the quota_exceed files once running jobs finish (poll grill_jobs_status); lower concurrency if it recurs." + attributesReuseGuidance + errorHandlingGuidance,
+	Description:  "Ingest multiple files into POMA Grill with controlled upload concurrency (default 5, max 10). Accepts up to 50 file paths. Returns job_ids immediately after uploads complete — does not wait for server-side processing; progress is reported by grill_jobs_status. The response includes a `scope` object identifying which project the documents were ingested into — ALWAYS tell the user the project (scope.project_name / scope.hint). Free-tier accounts should set concurrency to 1. When the account is at its concurrent-job capacity the API returns HTTP 429 too_many_jobs; those files come back with quota_exceed=true (counted in quota_exceeded_count) — they were NOT ingested. Retry only the quota_exceed files once running jobs finish (poll grill_jobs_status); lower concurrency if it recurs. Files with code fair_use_ingest_stopped were also NOT ingested: ingest is paused by fair use (not job capacity), so retry them only after retry_after_seconds, and tell the user." + attributesReuseGuidance + errorHandlingGuidance,
 	InputSchema:  grillIngestBatchInputSchema,
 	OutputSchema: grillIngestBatchOutputSchema,
 }
@@ -1097,10 +1114,10 @@ func GrillIngestBatch(ctx context.Context, _ *mcp.CallToolRequest, input GrillIn
 				results[i] = GrillIngestBatchResult{FilePath: fp, GrillError: errOut(authCode, "%s", authErr)}
 				return
 			}
-			if throttle, retryAfter, ok := interpretTooManyJobs(st, body); ok {
-				// Job-capacity backpressure (HTTP 429 too_many_jobs). Transient —
-				// bucket as quota_exceed so the caller retries once slots free.
-				results[i] = GrillIngestBatchResult{FilePath: fp, GrillError: GrillError{Error: throttle, Code: CodeTooManyJobs, Retryable: isRetryableCode(CodeTooManyJobs, 0), RetryAfterSeconds: retryAfter}, QuotaExceed: true}
+			if ge, ok := classifyIngestRefusal(st, body, "grill ingest"); ok {
+				// Only job-capacity backpressure is bucketed as quota_exceed so the
+				// caller retries once slots free; other refusals keep their code.
+				results[i] = GrillIngestBatchResult{FilePath: fp, GrillError: ge, QuotaExceed: ge.Code == CodeTooManyJobs}
 				return
 			}
 			if conflict, ok := interpretProjectConflict(st, body, "grill ingest"); ok {
@@ -1302,6 +1319,16 @@ func GrillJobsStatus(ctx context.Context, _ *mcp.CallToolRequest, input GrillJob
 			}
 			terminal := s.IsTerminal || isTerminalGrillStatus(s.Status)
 			res := GrillJobStatusResult{JobID: id, Status: s.Status, IsTerminal: terminal, Grill: s.Grill, GrillError: GrillError{Error: s.Error}}
+			if res.Status == "failed" && res.Error == "" {
+				res.Error = "job failed"
+			}
+			if jobFairUsePaused(s) {
+				// detail only detects the pause; its text is never echoed.
+				if res.Error == "" || res.Error == "job failed" {
+					res.Error = "fair use: ingest paused"
+				}
+				res.Error += fairUseJobHint
+			}
 			if res.Status == "failed" || res.Error != "" {
 				// Terminal job failure (or an error surfaced on a non-terminal status)
 				// — not retryable; fix the source doc.

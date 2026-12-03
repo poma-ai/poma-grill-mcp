@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/poma-ai/poma-cli/pkg/client"
@@ -89,11 +90,17 @@ const (
 	CodeProjectProtected = "project_protected"
 	CodeForbidden        = "forbidden"
 	CodeTooManyJobs      = "too_many_jobs"
-	CodeUpstreamError    = "upstream_error"
-	CodeTransportError   = "transport_error"
-	CodeParseError       = "parse_error"
-	CodeJobFailed        = "job_failed"
-	CodeStreamError      = "stream_error"
+	// Reason-specific refusals. Each is a distinct remedy, so each gets its own
+	// code (payment_required stays the credits-exhausted code).
+	CodeStorageCapExceeded       = "storage_cap_exceeded"
+	CodeOrgaSubscriptionRequired = "orga_subscription_required"
+	CodeFairUseIngestStopped     = "fair_use_ingest_stopped"
+	CodeFairUseSearchThrottled   = "fair_use_search_throttled"
+	CodeUpstreamError            = "upstream_error"
+	CodeTransportError           = "transport_error"
+	CodeParseError               = "parse_error"
+	CodeJobFailed                = "job_failed"
+	CodeStreamError              = "stream_error"
 )
 
 // GrillError is the shared, embeddable error envelope for every grill tool
@@ -103,7 +110,8 @@ const (
 // `retry_after_seconds` are purely additive (all omitempty). A machine-readable
 // Code accompanies every error so clients can branch on it instead of
 // string-matching the prose Error. Retryable is true only for transient codes
-// (too_many_jobs, transport_error, stream_error, and 5xx upstream_error).
+// (too_many_jobs, fair_use_ingest_stopped, fair_use_search_throttled,
+// transport_error, stream_error, and upstream_error for a 5xx or a 429).
 type GrillError struct {
 	Error             string `json:"error,omitempty"`
 	Code              string `json:"code,omitempty"`
@@ -112,23 +120,23 @@ type GrillError struct {
 }
 
 // errOut builds a GrillError with a code and a formatted message. Retryable is
-// left false; call sites that need it (too_many_jobs, transport_error,
-// stream_error, 5xx upstream_error) set it explicitly.
+// left false; call sites that need it set it from isRetryableCode.
 func errOut(code, format string, args ...any) GrillError {
 	return GrillError{Error: fmt.Sprintf(format, args...), Code: code}
 }
 
 // isRetryableCode is the single source of truth for the taxonomy's retry
-// contract: true only for too_many_jobs, transport_error, stream_error, and
-// upstream_error when httpStatus is 5xx. Pass httpStatus 0 for codes that
+// contract: true only for too_many_jobs, the fair_use_* codes, transport_error,
+// stream_error, and upstream_error when httpStatus is 5xx or 429 (an
+// unrecognised 429 reason). Pass httpStatus 0 for codes that
 // don't depend on it. Every call site that sets GrillError.Retryable derives
 // it from this function so the contract can't drift out of sync per-site.
 func isRetryableCode(code string, httpStatus int) bool {
 	switch code {
-	case CodeTooManyJobs, CodeTransportError, CodeStreamError:
+	case CodeTooManyJobs, CodeTransportError, CodeStreamError, CodeFairUseIngestStopped, CodeFairUseSearchThrottled:
 		return true
 	case CodeUpstreamError:
-		return httpStatus >= 500
+		return httpStatus >= 500 || httpStatus == http.StatusTooManyRequests
 	default:
 		return false
 	}
@@ -272,11 +280,7 @@ func interpretAuthError(ctx context.Context, inputToken string, statusCode int, 
 	src := tokenSource(ctx, inputToken)
 
 	if statusCode == http.StatusPaymentRequired {
-		return fmt.Sprintf(
-			"%s: credits exceeded (HTTP 402). The account associated with the token provided via %s has no remaining credits. "+
-				"Visit %s to check your usage and upgrade your plan.",
-			operation, src, consoleURL(),
-		), CodePaymentRequired
+		return interpretPaymentRequired(src, body, operation)
 	}
 
 	if statusCode == http.StatusUnauthorized {
@@ -376,6 +380,12 @@ func interpretTooManyJobs(statusCode int, body []byte) (msg string, retryAfter i
 	_ = json.Unmarshal(body, &errResp)
 	code := strings.Trim(string(errResp.Code), `"`)
 
+	// A 429 whose reason names something else (fair use, or a reason added
+	// later) is not job capacity; interpretFairUse and
+	// interpretUnknownTooManyRequests handle it.
+	if statusCode == http.StatusTooManyRequests && errResp.Reason != "" && errResp.Reason != "too_many_jobs" {
+		return "", 0, false
+	}
 	isCapacity := statusCode == http.StatusTooManyRequests ||
 		errResp.Reason == "too_many_jobs" ||
 		code == "too_many_jobs" ||
@@ -408,4 +418,213 @@ func interpretTooManyJobs(statusCode int, body []byte) (msg string, retryAfter i
 		retryAfter, detail,
 	)
 	return msg, retryAfter, true
+}
+
+// refusalEnvelope is the JSON shape shared by the 402/429/503 refusals. The
+// reason field is the discriminator; the status code alone is never enough
+// because one status carries several different remedies.
+type refusalEnvelope struct {
+	Reason            string `json:"reason"`
+	Error             string `json:"error"`
+	OrgaID            string `json:"orga_id"`
+	RetryAfterSeconds int    `json:"retry_after_seconds"`
+}
+
+func parseRefusal(body []byte) refusalEnvelope {
+	var e refusalEnvelope
+	_ = json.Unmarshal(body, &e)
+	return e
+}
+
+// interpretPaymentRequired maps a 402 to a message and code by reason. Only
+// quota_exceeded means "credits are exhausted"; the others have different
+// remedies. An unknown or missing reason gets a generic message that shows the
+// reason, so a new API reason is visible rather than mislabelled.
+func interpretPaymentRequired(src string, body []byte, operation string) (msg, code string) {
+	e := parseRefusal(body)
+	switch e.Reason {
+	case "quota_exceeded":
+		return fmt.Sprintf(
+			"%s: credits exhausted or subscription ended (HTTP 402, quota_exceeded). The payer of this project (the account behind the token provided via %s, or the organisation that owns the project) "+
+				"has no credits left, or its subscription has ended. Check the payer's subscription at %s first and renew it if it ended; add credits only if an active plan uses credits and the balance is exhausted.",
+			operation, src, consoleURL(),
+		), CodePaymentRequired
+	case "storage_cap_exceeded":
+		return fmt.Sprintf(
+			"%s: storage or file allowance reached (HTTP 402, storage_cap_exceeded). The plan covering this project cannot hold more documents or pages "+
+				"(this also applies when no subscription covers the project). Adding credits does not help. "+
+				"Delete documents you no longer need, move to a larger plan, or, if no subscription covers the project, subscribe, at %s.",
+			operation, consoleURL(),
+		), CodeStorageCapExceeded
+	case "orga_subscription_required":
+		who := "The organisation that owns this project"
+		if orgaIDRe.MatchString(e.OrgaID) {
+			who += " (orga_id " + e.OrgaID + ")"
+		}
+		return fmt.Sprintf(
+			"%s: organisation subscription required (HTTP 402, orga_subscription_required). %s has no active subscription of its own. "+
+				"Buying credits does not help. An organisation admin needs to subscribe the organisation at %s.",
+			operation, who, consoleURL(),
+		), CodeOrgaSubscriptionRequired
+	}
+	reason := publicReason(e.Reason)
+	return fmt.Sprintf(
+		"%s: payment required (HTTP 402, reason: %s). The request was refused for billing reasons. Check usage and plan at %s.",
+		operation, reason, consoleURL(),
+	), CodePaymentRequired
+}
+
+// Search throttling is retried inside the tool, bounded, so a brief throttle
+// never surfaces as a failure.
+const (
+	searchThrottleRetries = 2
+	searchThrottleMaxWait = 10 * time.Second
+	defaultRetryAfter     = 5
+)
+
+// throttleSleep waits d or until ctx ends. A variable so tests do not sleep.
+var throttleSleep = func(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// interpretFairUse recognises a 429 whose reason is a fair-use refusal and
+// returns the classified error. ok is false for any other response, including
+// a 429 with another reason.
+func interpretFairUse(statusCode int, body []byte, operation string) (GrillError, bool) {
+	if statusCode != http.StatusTooManyRequests {
+		return GrillError{}, false
+	}
+	e := parseRefusal(body)
+	retry := e.RetryAfterSeconds
+	if retry <= 0 {
+		retry = defaultRetryAfter
+	}
+	switch e.Reason {
+	case "fair_use_ingest_stopped":
+		return GrillError{
+			Error: fmt.Sprintf(
+				"%s: ingest paused by fair use (HTTP 429, fair_use_ingest_stopped). The document was NOT ingested. "+
+					"This is not a job-capacity problem: polling grill_jobs_status does not help. "+
+					"Ingest resumes when the account's fair-use level recovers, at the latest when the plan's period refills. "+
+					"Tell the user, do not retry in a loop, and retry the same ingest no sooner than ~%ds. Searching still works.",
+				operation, retry),
+			Code: CodeFairUseIngestStopped, Retryable: isRetryableCode(CodeFairUseIngestStopped, 0), RetryAfterSeconds: retry,
+		}, true
+	case "fair_use_search_throttled":
+		return GrillError{
+			Error: fmt.Sprintf(
+				"%s: search throttled by fair use (HTTP 429, fair_use_search_throttled). The search did NOT fail permanently: "+
+					"the account exceeded the search pace of its fair-use level. Tell the user it was throttled, wait ~%ds, then retry the same search.",
+				operation, retry),
+			Code: CodeFairUseSearchThrottled, Retryable: isRetryableCode(CodeFairUseSearchThrottled, 0), RetryAfterSeconds: retry,
+		}, true
+	}
+	return GrillError{}, false
+}
+
+// interpretUnknownTooManyRequests covers a 429 with a reason this server does
+// not know: generic, shows the reason, retryable with the server's hint.
+func interpretUnknownTooManyRequests(statusCode int, body []byte, operation string) (GrillError, bool) {
+	if statusCode != http.StatusTooManyRequests {
+		return GrillError{}, false
+	}
+	e := parseRefusal(body)
+	retry := e.RetryAfterSeconds
+	if retry <= 0 {
+		retry = defaultRetryAfter
+	}
+	reason := publicReason(e.Reason)
+	return GrillError{
+		Error: fmt.Sprintf("%s: too many requests (HTTP 429, reason: %s). Wait ~%ds, then retry.",
+			operation, reason, retry),
+		Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, http.StatusTooManyRequests), RetryAfterSeconds: retry,
+	}, true
+}
+
+// ingestUnavailable maps a 503 on ingest to a retriable error. The body does
+// not prove which layer answered (the API fails an ingest closed with Retry-After
+// 5 when it cannot read its fair-use state, but a proxy answers 503 too), so the
+// message claims only what is known: the request was not accepted or its
+// outcome is unknown.
+func ingestUnavailable(statusCode int, body []byte, operation string) (GrillError, bool) {
+	if statusCode != http.StatusServiceUnavailable {
+		return GrillError{}, false
+	}
+	e := parseRefusal(body)
+	retry := e.RetryAfterSeconds
+	if retry <= 0 {
+		retry = defaultRetryAfter
+	}
+	return GrillError{
+		Error: fmt.Sprintf("%s: temporarily unavailable (HTTP 503). The request was not accepted or its outcome is unknown. This is transient: "+
+			"the document may already be indexed if the response was lost after acceptance. Check the ORIGINAL project with the same credentials via grill_docs_list (a refused ingest has no job_id); if you can confirm a matching document there, use it and do not ingest again. Only if it is absent, or you cannot tell, retry after the full ~%ds. Re-ingesting is safe because identical content is deduplicated, but a dedup hit can still use conversion credits.",
+			operation, retry),
+		Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, http.StatusServiceUnavailable), RetryAfterSeconds: retry,
+	}, true
+}
+
+// classifyIngestRefusal is the one place that turns a non-success ingest
+// answer into a classified error, shared by the MCP tools and /ingest-upload.
+// Order matters: fair-use reasons before the job-capacity check (which treats a
+// reasonless 429 as capacity), the unknown-reason 429 after it.
+func classifyIngestRefusal(status int, body []byte, operation string) (GrillError, bool) {
+	if ge, ok := interpretFairUse(status, body, operation); ok {
+		return ge, true
+	}
+	if msg, retryAfter, ok := interpretTooManyJobs(status, body); ok {
+		return GrillError{Error: msg, Code: CodeTooManyJobs, Retryable: isRetryableCode(CodeTooManyJobs, 0), RetryAfterSeconds: retryAfter}, true
+	}
+	if ge, ok := interpretUnknownTooManyRequests(status, body, operation); ok {
+		return ge, true
+	}
+	return ingestUnavailable(status, body, operation)
+}
+
+var orgaIDRe = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
+
+var reasonRe = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+
+// publicReason returns the reason only when it is a plain identifier, else
+// "none given", so no upstream text reaches the message.
+func publicReason(r string) string {
+	if reasonRe.MatchString(r) {
+		return r
+	}
+	return "none given"
+}
+
+const fairUseMarker = "fair use: ingest paused"
+
+// jobFairUsePaused reports whether a job status says the job was stopped by the
+// fair-use ingest pause. The text may sit in `error` or in `detail`.
+func jobFairUsePaused(s *jobStatusFull) bool {
+	return s.detailFairUse || strings.Contains(strings.ToLower(s.Error), fairUseMarker)
+}
+
+const fairUseJobHint = " (ingest is paused by fair use, not a job-capacity problem: tell the user and submit a fresh ingest after the pause clears; polling again only re-reads this failed job)"
+
+// jobFailureMessage builds the job_failed text for a failed job status. The
+// `error` field is echoed as before. `detail` is used only to detect the
+// fair-use pause: its text is never included, so an upstream body in it (a
+// proxy page naming an internal host) cannot reach the output.
+func jobFailureMessage(s *jobStatusFull) string {
+	paused := jobFairUsePaused(s)
+	msg := "job failed"
+	switch {
+	case s.Error != "":
+		msg += ": " + s.Error
+	case paused:
+		msg += ": fair use: ingest paused"
+	}
+	if paused {
+		msg += fairUseJobHint
+	}
+	return msg
 }
