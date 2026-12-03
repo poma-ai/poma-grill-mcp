@@ -468,3 +468,74 @@ func TestBatchRefusalsByReason(t *testing.T) {
 		})
 	}
 }
+
+// P3 follow-ups: no raw upstream body in any generic or too_many_jobs message,
+// legacy 402 shapes still read as a credit shortfall, and an orga_access_unavailable
+// 503 says nothing was ingested.
+func TestNoRawBodyInGenericMessages(t *testing.T) {
+	const leak = "internal-host.corp.example"
+	page := `<html>` + leak + `</html>`
+	if m := upstreamHTTPMessage("op", 502, []byte(page)); strings.Contains(m, leak) || !strings.Contains(m, "HTTP 502") {
+		t.Errorf("html body echoed: %s", m)
+	}
+	if m := upstreamHTTPMessage("op", 500, []byte(`{"error":"db down\n\u001b[31m"}`)); !strings.Contains(m, "db down") || strings.ContainsAny(m, "\n\x1b") {
+		t.Errorf("json error not cleaned: %q", m)
+	}
+	if m := upstreamHTTPMessage("op", 500, []byte(`{"error":"`+strings.Repeat("x", 500)+`"}`)); strings.Count(m, "x") > echoMax {
+		t.Errorf("not bounded: %d", len(m))
+	}
+	if m, _, ok := interpretTooManyJobs(429, []byte(page)); !ok || strings.Contains(m, leak) || strings.Contains(m, "Server:") {
+		t.Errorf("reasonless html 429 echoed: ok=%v %s", ok, m)
+	}
+	if m, _, ok := interpretTooManyJobs(429, []byte(`{"reason":"too_many_jobs","error":"Accounts can have 1000 active jobs."}`)); !ok || !strings.Contains(m, "1000 active jobs") {
+		t.Errorf("real too_many_jobs lost its server text: %s", m)
+	}
+	// Every generic fallback, through a real tool call.
+	for name, run := range map[string]func() string{
+		"ingest": func() string {
+			_, o, _ := GrillIngest(context.Background(), nil, GrillIngestInput{Token: "tok", URL: "https://example.com/a.pdf"})
+			return o.Error
+		},
+		"search": func() string {
+			_, o, _ := GrillSearch(context.Background(), nil, GrillSearchInput{Token: "tok", Query: "q"})
+			return o.Error
+		},
+		"projects": func() string {
+			_, o, _ := GrillProjects(context.Background(), nil, GrillProjectsInput{Token: "tok"})
+			return o.Error
+		},
+		"jobs_status": func() string {
+			_, o, _ := GrillJobsStatus(context.Background(), nil, GrillJobsStatusInput{Token: "tok", JobIDs: []string{"j"}})
+			return o.Results[0].Error
+		},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(502)
+			_, _ = w.Write([]byte(page))
+		}))
+		t.Setenv("POMA_API_BASE_URL", srv.URL)
+		if e := run(); strings.Contains(e, leak) || !strings.Contains(e, "HTTP 502") {
+			t.Errorf("%s: %q", name, e)
+		}
+		srv.Close()
+	}
+}
+
+func TestLegacy402StillReadsAsCredits(t *testing.T) {
+	for name, body := range map[string]string{"string code": `{"code":"quota_exceeded"}`, "plaintext": "quota exceeded"} {
+		m, code := interpretAuthError(context.Background(), "tok", 402, []byte(body), "op")
+		if code != CodePaymentRequired || !strings.Contains(m, "credits exhausted") {
+			t.Errorf("%s: %q %q", name, code, m)
+		}
+	}
+	if m, _ := interpretAuthError(context.Background(), "tok", 402, []byte(`{"reason":"storage_cap_exceeded","code":"quota_exceeded"}`), "op"); strings.Contains(m, "credits exhausted") {
+		t.Errorf("an explicit reason must win over a legacy code: %s", m)
+	}
+}
+
+func TestOrgaAccessUnavailable503(t *testing.T) {
+	g, ok := ingestUnavailable(503, []byte(`{"reason":"orga_access_unavailable"}`), "op")
+	if !ok || !g.Retryable || g.RetryAfterSeconds != 5 || !strings.Contains(g.Error, "NOT ingested") || !strings.Contains(g.Error, "HTTP 503") || strings.Contains(g.Error, "outcome is unknown") {
+		t.Errorf("%+v", g)
+	}
+}

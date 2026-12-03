@@ -1,4 +1,4 @@
-import { apiBaseURL, statusAPIBaseURL } from "../common.js";
+import { apiBaseURL, statusAPIBaseURL, upstreamHTTPMessage } from "../common.js";
 import type { GrillClient } from "./grillClient.js";
 
 export interface JobStatusFull {
@@ -137,7 +137,7 @@ export async function streamJobStatus(
   const res = await fetch(url, { method: "GET", headers, signal });
   if (!res.ok) {
     const body = await res.text();
-    throw new Error(`status stream: HTTP ${res.status}: ${body}`);
+    throw new Error(upstreamHTTPMessage("status stream", res.status, body));
   }
   if (!res.body) {
     throw new Error("status stream: empty response body");
@@ -242,7 +242,7 @@ export async function peekJobStatus(client: GrillClient, jobID: string): Promise
   }
   const text = await res.text();
   if (!res.ok) {
-    return { status: null, httpStatus: res.status, error: `job status: HTTP ${res.status}: ${text}` };
+    return { status: null, httpStatus: res.status, error: upstreamHTTPMessage("job status", res.status, text) };
   }
   try {
     const status = JSON.parse(text) as JobStatusFull;

@@ -1,5 +1,5 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { codedError, ErrorCode, getToken, interpretAuthError, isProjectKey, successResult, type ToolContext } from "../common.js";
+import { codedError, ErrorCode, getToken, interpretAuthError, isProjectKey, successResult, upstreamHTTPMessage, type ToolContext } from "../common.js";
 import { GrillClient } from "../client/grillClient.js";
 
 interface ProjectInfo {
@@ -41,7 +41,7 @@ export async function grillProjects(
   if (authErr) return codedError(authErr.code, authErr.message);
   const text = new TextDecoder("utf-8").decode(res.body);
   if (res.status !== 200) {
-    return codedError(ErrorCode.UpstreamError, `grill projects: HTTP ${res.status}: ${text}`, {
+    return codedError(ErrorCode.UpstreamError, upstreamHTTPMessage("grill projects", res.status, res.body), {
       httpStatus: res.status,
     });
   }

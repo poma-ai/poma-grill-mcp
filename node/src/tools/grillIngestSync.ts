@@ -12,6 +12,7 @@ import {
   successResult,
   toolError,
   type ToolContext,
+  upstreamHTTPMessage,
 } from "../common.js";
 import { GrillClient, parseJob } from "../client/grillClient.js";
 import { resolveIngestPayload } from "../client/ingestPayload.js";
@@ -71,8 +72,7 @@ export async function grillIngestSync(
   const conflict = interpretProjectConflict(ingestRes.status, ingestRes.body, "grill ingest");
   if (conflict) return codedError(ErrorCode.InvalidInput, conflict.message);
   if (ingestRes.status !== 201) {
-    const text = new TextDecoder("utf-8").decode(ingestRes.body);
-    return codedError(ErrorCode.UpstreamError, `grill ingest: HTTP ${ingestRes.status}: ${text}`, {
+    return codedError(ErrorCode.UpstreamError, upstreamHTTPMessage("grill ingest", ingestRes.status, ingestRes.body), {
       httpStatus: ingestRes.status,
     });
   }

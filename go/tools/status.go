@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -155,7 +155,7 @@ func streamJobStatus(ctx context.Context, c *client.Client, jobID, statusBaseURL
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("status stream: HTTP %d: %s", resp.StatusCode, string(body))
+		return errors.New(upstreamHTTPMessage("status stream", resp.StatusCode, body))
 	}
 	scanner := bufio.NewScanner(resp.Body)
 	var eventType, data string
@@ -214,7 +214,7 @@ func peekJobStatus(ctx context.Context, c *client.Client, jobID string) (*jobSta
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return nil, resp.StatusCode, fmt.Errorf("job status: HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, resp.StatusCode, errors.New(upstreamHTTPMessage("job status", resp.StatusCode, body))
 	}
 	var s jobStatusFull
 	if err := json.Unmarshal(body, &s); err != nil {

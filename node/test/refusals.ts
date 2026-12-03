@@ -202,6 +202,53 @@ async function main(): Promise<void> {
     check("jobs_status detail-only failure: exactly 'job failed'", st.error === "job failed" && st.code === "job_failed", JSON.stringify(st));
   }
 
+  // ---- generic messages never echo a raw body ---------------------------
+  console.log("no raw body:");
+  const page = `<html>${LEAK}</html>`;
+  handler = () => ({ status: 502, body: page });
+  for (const [name, run] of Object.entries({
+    ingest: async () => sc(await grillIngest({ token: "tok", file_path: file }, ctx)).error,
+    ingest_sync: async () => sc(await grillIngestSync({ token: "tok", file_path: file }, ctx)).error,
+    batch: async () => ((sc(await grillIngestBatch({ token: "tok", file_paths: [file] }, ctx)).results as Record<string, unknown>[])[0] ?? {}).error,
+    search: async () => sc(await grillSearch({ token: "tok", query: "q" }, ctx)).error,
+    projects: async () => sc(await grillProjects({ token: "tok" }, ctx)).error,
+    jobs_status: async () => ((sc(await grillJobsStatus({ token: "tok", job_ids: ["j"] }, ctx)).results as Record<string, unknown>[])[0] ?? {}).error,
+  } as Record<string, () => Promise<unknown>>)) {
+    const e = String(await run());
+    check(`${name}: html 502 not echoed`, !e.includes(LEAK) && e.includes("HTTP 502"), e);
+  }
+  handler = () => ({ status: 500, body: `{"error":"db down\\n\\u001b[31m${"x".repeat(500)}"}` });
+  {
+    const e = String(sc(await grillSearch({ token: "tok", query: "q" }, ctx)).error);
+    check("json error field kept, cleaned and bounded", e.includes("db down") && !/[\u0000-\u001f]/.test(e) && e.length < 300, e);
+  }
+  handler = () => ({ status: 429, body: page });
+  {
+    const e = String(sc(await grillIngest({ token: "tok", file_path: file }, ctx)).error);
+    check("reasonless html 429: too_many_jobs without raw body", e.includes("job queue full") && !e.includes(LEAK) && !e.includes("Server:"), e);
+    handler = () => ({ status: 429, body: `{"reason":"too_many_jobs","error":"Accounts can have 1000 active jobs."}` });
+    const e2 = String(sc(await grillIngest({ token: "tok", file_path: file }, ctx)).error);
+    check("real too_many_jobs keeps its server text", e2.includes("1000 active jobs"), e2);
+  }
+
+  // ---- legacy 402 and orga_access_unavailable ---------------------------
+  for (const [name, body] of [["string code", `{"code":"quota_exceeded"}`], ["plaintext", "quota exceeded"]] as const) {
+    handler = () => ({ status: 402, body });
+    const r = sc(await grillProjects({ token: "tok" }, ctx));
+    check(`legacy 402 ${name} reads as credits`, r.code === "payment_required" && String(r.error).includes("credits exhausted"), JSON.stringify(r));
+  }
+  handler = () => ({ status: 402, body: `{"reason":"storage_cap_exceeded","code":"quota_exceeded"}` });
+  {
+    const r = sc(await grillProjects({ token: "tok" }, ctx));
+    check("explicit reason wins over legacy code", r.code === "storage_cap_exceeded", JSON.stringify(r));
+  }
+  handler = (url) => (url.includes("/ingest") ? { status: 503, body: `{"reason":"orga_access_unavailable"}` } : { status: 200, body: "[]" });
+  {
+    const r = sc(await grillIngest({ token: "tok", file_path: file }, ctx));
+    const e = String(r.error);
+    check("503 orga_access_unavailable: NOT ingested, retryable", r.retryable === true && r.retry_after_seconds === 5 && e.includes("NOT ingested") && e.includes("HTTP 503") && !e.includes("outcome is unknown"), JSON.stringify(r));
+  }
+
   // ---- retry contract ----------------------------------------------------
   check("fair_use codes retryable, storage/orga terminal", isRetryableCode(ErrorCode.FairUseIngestStopped) && isRetryableCode(ErrorCode.FairUseSearchThrottled) && !isRetryableCode(ErrorCode.StorageCapExceeded) && !isRetryableCode(ErrorCode.OrgaSubscriptionRequired));
   check("upstream_error retryable for 5xx and 429 only", isRetryableCode("upstream_error", 503) && isRetryableCode("upstream_error", 429) && !isRetryableCode("upstream_error", 404));

@@ -224,7 +224,7 @@ func grillIngestWithWait(ctx context.Context, req *mcp.CallToolRequest, input Gr
 		return errResult(), GrillIngestOutput{GrillError: errOut(CodeInvalidInput, "%s", conflict)}, nil
 	}
 	if st != http.StatusCreated {
-		return errResult(), GrillIngestOutput{GrillError: GrillError{Error: fmt.Sprintf("grill ingest: HTTP %d: %s", st, string(body)), Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, st)}}, nil
+		return errResult(), GrillIngestOutput{GrillError: GrillError{Error: upstreamHTTPMessage("grill ingest", st, body), Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, st)}}, nil
 	}
 
 	j, err := client.ParseJob(body)
@@ -502,7 +502,7 @@ func GrillSearch(ctx context.Context, _ *mcp.CallToolRequest, input GrillSearchI
 		return errResult(), GrillSearchOutput{GrillError: errOut(CodeInvalidInput, "%s", conflict)}, nil
 	}
 	if st != http.StatusOK {
-		return errResult(), GrillSearchOutput{GrillError: GrillError{Error: fmt.Sprintf("grill search: HTTP %d: %s", st, string(respBody)), Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, st)}}, nil
+		return errResult(), GrillSearchOutput{GrillError: GrillError{Error: upstreamHTTPMessage("grill search", st, respBody), Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, st)}}, nil
 	}
 
 	var result struct {
@@ -910,7 +910,7 @@ func GrillDocsList(ctx context.Context, _ *mcp.CallToolRequest, input GrillDocsL
 			return p, &ge, true
 		}
 		if st != http.StatusOK {
-			ge := GrillError{Error: fmt.Sprintf("grill docs list: HTTP %d: %s", st, string(body)), Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, st)}
+			ge := GrillError{Error: upstreamHTTPMessage("grill docs list", st, body), Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, st)}
 			return p, &ge, false
 		}
 		if err := json.Unmarshal(body, &p); err != nil {
@@ -1130,7 +1130,7 @@ func GrillIngestBatch(ctx context.Context, _ *mcp.CallToolRequest, input GrillIn
 				return
 			}
 			if st != http.StatusCreated {
-				results[i] = GrillIngestBatchResult{FilePath: fp, GrillError: GrillError{Error: fmt.Sprintf("HTTP %d: %s", st, string(body)), Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, st)}}
+				results[i] = GrillIngestBatchResult{FilePath: fp, GrillError: GrillError{Error: upstreamHTTPMessage("grill ingest", st, body), Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, st)}}
 				return
 			}
 
@@ -1475,7 +1475,7 @@ func GrillProjects(ctx context.Context, _ *mcp.CallToolRequest, input GrillProje
 		return errResult(), GrillProjectsOutput{GrillError: errOut(authCode, "%s", authErr)}, nil
 	}
 	if st != http.StatusOK {
-		return errResult(), GrillProjectsOutput{GrillError: GrillError{Error: fmt.Sprintf("grill projects: HTTP %d: %s", st, string(body)), Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, st)}}, nil
+		return errResult(), GrillProjectsOutput{GrillError: GrillError{Error: upstreamHTTPMessage("grill projects", st, body), Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, st)}}, nil
 	}
 
 	var projects []grillProject

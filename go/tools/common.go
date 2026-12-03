@@ -401,21 +401,24 @@ func interpretTooManyJobs(statusCode int, body []byte) (msg string, retryAfter i
 
 	// The migrated envelope renames the human field message→error; read error
 	// first so the LLM detail stays populated across the rename, falling back to
-	// the legacy message and finally the raw body.
+	// the legacy message. A body that carries neither (a proxy page, plaintext)
+	// is not echoed.
 	detail := errResp.Error
 	if detail == "" {
 		detail = errResp.Message
 	}
-	if detail == "" {
-		detail = strings.TrimSpace(string(body))
+	detail = sanitizeEcho(detail)
+	server := ""
+	if detail != "" {
+		server = " Server: " + detail
 	}
 
 	msg = fmt.Sprintf(
 		"grill ingest: job queue full — the account is at its concurrent-job capacity (too_many_jobs). "+
 			"This is a TRANSIENT backpressure signal, NOT a failure: the document was NOT ingested and no credits were spent. "+
 			"Wait ~%ds, then retry this same ingest. Do NOT send more ingests until capacity frees — "+
-			"poll grill_jobs_status and resume only once active jobs drop below the account limit. Server: %s",
-		retryAfter, detail,
+			"poll grill_jobs_status and resume only once active jobs drop below the account limit.%s",
+		retryAfter, server,
 	)
 	return msg, retryAfter, true
 }
@@ -442,6 +445,9 @@ func parseRefusal(body []byte) refusalEnvelope {
 // reason, so a new API reason is visible rather than mislabelled.
 func interpretPaymentRequired(src string, body []byte, operation string) (msg, code string) {
 	e := parseRefusal(body)
+	if e.Reason == "" && legacyQuotaExceeded(body) {
+		e.Reason = "quota_exceeded"
+	}
 	switch e.Reason {
 	case "quota_exceeded":
 		return fmt.Sprintf(
@@ -562,6 +568,14 @@ func ingestUnavailable(statusCode int, body []byte, operation string) (GrillErro
 	if retry <= 0 {
 		retry = defaultRetryAfter
 	}
+	if e.Reason == "orga_access_unavailable" {
+		// The API refused before changing anything: nothing was ingested.
+		return GrillError{
+			Error: fmt.Sprintf("%s: organisation access could not be checked (HTTP 503, orga_access_unavailable). The request was refused without changing anything: the document was NOT ingested. Retry the same call after ~%ds.",
+				operation, retry),
+			Code: CodeUpstreamError, Retryable: isRetryableCode(CodeUpstreamError, http.StatusServiceUnavailable), RetryAfterSeconds: retry,
+		}, true
+	}
 	return GrillError{
 		Error: fmt.Sprintf("%s: temporarily unavailable (HTTP 503). The request was not accepted or its outcome is unknown. This is transient: "+
 			"the document may already be indexed if the response was lost after acceptance. Check the ORIGINAL project with the same credentials via grill_docs_list (a refused ingest has no job_id); if you can confirm a matching document there, use it and do not ingest again. Only if it is absent, or you cannot tell, retry after the full ~%ds. Re-ingesting is safe because identical content is deduplicated, but a dedup hit can still use conversion credits.",
@@ -627,4 +641,52 @@ func jobFailureMessage(s *jobStatusFull) string {
 		msg += fairUseJobHint
 	}
 	return msg
+}
+
+const echoMax = 200
+
+// sanitizeEcho strips control characters and bounds a server-provided text.
+func sanitizeEcho(text string) string {
+	text = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(text))
+	if r := []rune(text); len(r) > echoMax {
+		text = string(r[:echoMax]) + "..."
+	}
+	return text
+}
+
+// upstreamHTTPMessage is the text of a generic non-success answer: the status
+// plus the body's own `error` (or `message`) field when the body is JSON that
+// carries one, bounded and cleaned. A body that is not such JSON (a proxy page,
+// plaintext) is never echoed.
+func upstreamHTTPMessage(operation string, status int, body []byte) string {
+	var e struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(body, &e)
+	detail := e.Error
+	if detail == "" {
+		detail = e.Message
+	}
+	if detail = sanitizeEcho(detail); detail != "" {
+		return fmt.Sprintf("%s: HTTP %d: %s", operation, status, detail)
+	}
+	return fmt.Sprintf("%s: HTTP %d", operation, status)
+}
+
+// legacyQuotaExceeded recognises the pre-reason shapes of a credit shortfall: a
+// string code "quota_exceeded" or the plaintext body "quota exceeded".
+func legacyQuotaExceeded(body []byte) bool {
+	var c struct {
+		Code json.RawMessage `json:"code"`
+	}
+	if json.Unmarshal(body, &c) == nil && strings.Trim(string(c.Code), `"`) == "quota_exceeded" {
+		return true
+	}
+	return strings.TrimSpace(string(body)) == "quota exceeded"
 }

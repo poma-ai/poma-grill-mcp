@@ -13,6 +13,7 @@ import {
   successResult,
   toolError,
   type ToolContext,
+  upstreamHTTPMessage,
 } from "../common.js";
 import { GrillClient, parseJob } from "../client/grillClient.js";
 import { resolveIngestPayload } from "../client/ingestPayload.js";
@@ -126,8 +127,7 @@ export async function grillIngestBatch(
             continue;
           }
           if (res.status !== 201) {
-            const text = new TextDecoder("utf-8").decode(res.body);
-            const ge = makeGrillError(ErrorCode.UpstreamError, `HTTP ${res.status}: ${text}`, {
+            const ge = makeGrillError(ErrorCode.UpstreamError, upstreamHTTPMessage("grill ingest", res.status, res.body), {
               httpStatus: res.status,
             });
             results[i] = { file_path: fp, ...grillErrorFields(ge) };

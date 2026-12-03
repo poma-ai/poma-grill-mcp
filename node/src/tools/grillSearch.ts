@@ -15,6 +15,7 @@ import {
   projectIDSource,
   successResult,
   type ToolContext,
+  upstreamHTTPMessage,
 } from "../common.js";
 import { GrillClient } from "../client/grillClient.js";
 import { resolveScope, scopeFields } from "../scope.js";
@@ -105,8 +106,7 @@ export async function grillSearch(
   const conflict = interpretProjectConflict(res.status, res.body, "grill search");
   if (conflict) return codedError(ErrorCode.InvalidInput, conflict.message);
   if (res.status !== 200) {
-    const text = new TextDecoder("utf-8").decode(res.body);
-    return codedError(ErrorCode.UpstreamError, `grill search: HTTP ${res.status}: ${text}`, { httpStatus: res.status });
+    return codedError(ErrorCode.UpstreamError, upstreamHTTPMessage("grill search", res.status, res.body), { httpStatus: res.status });
   }
 
   let parsed: { context?: string; assets?: Record<string, unknown> | null };

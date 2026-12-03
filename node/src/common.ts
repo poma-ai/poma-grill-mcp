@@ -416,13 +416,16 @@ export function interpretTooManyJobs(
   }
 
   if (retryAfterSeconds <= 0) retryAfterSeconds = 5;
-  const detail = serverMessage && serverMessage.length > 0 ? serverMessage : text;
+  // Server text only from the body's own error/message field: a proxy page or
+  // plaintext body is not echoed.
+  const detail = sanitizeEcho(serverMessage ?? "");
+  const server = detail !== "" ? ` Server: ${detail}` : "";
 
   const message =
     `grill ingest: job queue full — the account is at its concurrent-job capacity (too_many_jobs). ` +
     `This is a TRANSIENT backpressure signal, NOT a failure: the document was NOT ingested and no credits were spent. ` +
     `Wait ~${retryAfterSeconds}s, then retry this same ingest. Do NOT send more ingests until capacity frees — ` +
-    `poll grill_jobs_status and resume only once active jobs drop below the account limit. Server: ${detail}`;
+    `poll grill_jobs_status and resume only once active jobs drop below the account limit.${server}`;
 
   return { ok: true, message, retryAfterSeconds };
 }
@@ -472,6 +475,7 @@ function retryHint(r: Refusal): number {
 
 function interpretPaymentRequired(src: string, body: Uint8Array, operation: string): { message: string; code: string } {
   const e = parseRefusal(body);
+  if (e.reason === "" && legacyQuotaExceeded(body)) e.reason = "quota_exceeded";
   switch (e.reason) {
     case "quota_exceeded":
       return {
@@ -505,6 +509,48 @@ function interpretPaymentRequired(src: string, body: Uint8Array, operation: stri
       `Check usage and plan at ${consoleUrl()}.`,
     code: ErrorCode.PaymentRequired,
   };
+}
+
+const ECHO_MAX = 200;
+
+/** Strips control characters and bounds a server-provided text. */
+export function sanitizeEcho(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  const clean = text.trim().replace(/[\u0000-\u001f\u007f]/g, "");
+  const chars = Array.from(clean);
+  return chars.length > ECHO_MAX ? chars.slice(0, ECHO_MAX).join("") + "..." : clean;
+}
+
+/**
+ * The text of a generic non-success answer: the status plus the body's own
+ * `error` (or `message`) field when the body is JSON that carries one, bounded
+ * and cleaned. Any other body (a proxy page, plaintext) is never echoed.
+ */
+export function upstreamHTTPMessage(operation: string, status: number, body: Uint8Array | string): string {
+  const raw = typeof body === "string" ? body : new TextDecoder("utf-8").decode(body);
+  let detail = "";
+  try {
+    const p = JSON.parse(raw) as Record<string, unknown>;
+    if (p && typeof p === "object" && !Array.isArray(p)) {
+      const t = typeof p.error === "string" && p.error !== "" ? p.error : typeof p.message === "string" ? p.message : "";
+      detail = sanitizeEcho(t);
+    }
+  } catch {
+    // not JSON: nothing to echo
+  }
+  return detail !== "" ? `${operation}: HTTP ${status}: ${detail}` : `${operation}: HTTP ${status}`;
+}
+
+/** Pre-reason shapes of a credit shortfall: string code "quota_exceeded" or plaintext "quota exceeded". */
+function legacyQuotaExceeded(body: Uint8Array): boolean {
+  const raw = new TextDecoder("utf-8").decode(body).trim();
+  if (raw === "quota exceeded") return true;
+  try {
+    const p = JSON.parse(raw) as Record<string, unknown>;
+    return p !== null && typeof p === "object" && p.code === "quota_exceeded";
+  } catch {
+    return false;
+  }
 }
 
 /** A 429 with a fair-use reason, or undefined for any other response. */
@@ -552,7 +598,16 @@ export function interpretUnknownTooManyRequests(
 /** A 503 on ingest: retryable, outcome unknown. */
 export function ingestUnavailable(statusCode: number, body: Uint8Array, operation: string): GrillError | undefined {
   if (statusCode !== 503) return undefined;
-  const retry = retryHint(parseRefusal(body));
+  const refusal = parseRefusal(body);
+  const retry = retryHint(refusal);
+  if (refusal.reason === "orga_access_unavailable") {
+    // The API refused before changing anything: nothing was ingested.
+    return makeGrillError(
+      ErrorCode.UpstreamError,
+      `${operation}: organisation access could not be checked (HTTP 503, orga_access_unavailable). The request was refused without changing anything: the document was NOT ingested. Retry the same call after ~${retry}s.`,
+      { httpStatus: 503, retryAfterSeconds: retry },
+    );
+  }
   return makeGrillError(
     ErrorCode.UpstreamError,
     `${operation}: temporarily unavailable (HTTP 503). The request was not accepted or its outcome is unknown. This is transient: ` +
