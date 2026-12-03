@@ -6,7 +6,7 @@ import {
   getToken,
   interpretAuthError,
   interpretProjectConflict,
-  interpretTooManyJobs,
+  classifyIngestRefusal,
   makeGrillError,
   projectIDSource,
   successResult,
@@ -65,12 +65,8 @@ export async function grillIngest(
 
   const authErr = interpretAuthError(args.token, res.status, res.body, "grill ingest");
   if (authErr) return codedError(authErr.code, authErr.message);
-  const throttle = interpretTooManyJobs(res.status, res.body);
-  if (throttle.ok) {
-    return toolError(
-      makeGrillError(ErrorCode.TooManyJobs, throttle.message, { retryAfterSeconds: throttle.retryAfterSeconds }),
-    );
-  }
+  const refusal = classifyIngestRefusal(res.status, res.body, "grill ingest");
+  if (refusal) return toolError(refusal);
   const conflict = interpretProjectConflict(res.status, res.body, "grill ingest");
   if (conflict) return codedError(ErrorCode.InvalidInput, conflict.message);
   if (res.status !== 201) {

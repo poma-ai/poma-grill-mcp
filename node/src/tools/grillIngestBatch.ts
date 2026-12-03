@@ -7,7 +7,7 @@ import {
   grillErrorFields,
   interpretAuthError,
   interpretProjectConflict,
-  interpretTooManyJobs,
+  classifyIngestRefusal,
   makeGrillError,
   projectIDSource,
   successResult,
@@ -101,14 +101,15 @@ export async function grillIngestBatch(
             results[i] = { file_path: fp, ...grillErrorFields(ge) };
             continue;
           }
-          const throttle = interpretTooManyJobs(res.status, res.body);
-          if (throttle.ok) {
-            // Job-capacity backpressure (HTTP 429 too_many_jobs). Transient —
-            // bucket as quota_exceed so the caller retries once slots free.
-            const ge = makeGrillError(ErrorCode.TooManyJobs, throttle.message, {
-              retryAfterSeconds: throttle.retryAfterSeconds,
-            });
-            results[i] = { file_path: fp, ...grillErrorFields(ge), quota_exceed: true };
+          const refusal = classifyIngestRefusal(res.status, res.body, "grill ingest");
+          if (refusal) {
+            // Only job-capacity backpressure is bucketed as quota_exceed so the
+            // caller retries once slots free; other refusals keep their code.
+            results[i] = {
+              file_path: fp,
+              ...grillErrorFields(refusal),
+              ...(refusal.code === ErrorCode.TooManyJobs ? { quota_exceed: true } : {}),
+            };
             continue;
           }
           const conflict = interpretProjectConflict(res.status, res.body, "grill ingest");

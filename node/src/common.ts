@@ -158,6 +158,10 @@ export const ErrorCode = {
   ProjectProtected: "project_protected",
   Forbidden: "forbidden",
   TooManyJobs: "too_many_jobs",
+  StorageCapExceeded: "storage_cap_exceeded",
+  OrgaSubscriptionRequired: "orga_subscription_required",
+  FairUseIngestStopped: "fair_use_ingest_stopped",
+  FairUseSearchThrottled: "fair_use_search_throttled",
   UpstreamError: "upstream_error",
   TransportError: "transport_error",
   ParseError: "parse_error",
@@ -167,8 +171,9 @@ export const ErrorCode = {
 
 /**
  * Single source of truth for the taxonomy's retry contract: true only for
- * too_many_jobs, transport_error, stream_error, and upstream_error when
- * httpStatus is 5xx. Pass httpStatus 0 for codes that don't depend on it.
+ * too_many_jobs, the fair_use_* codes, transport_error, stream_error, and
+ * upstream_error when httpStatus is 5xx or 429 (an unrecognised 429 reason).
+ * Pass httpStatus 0 for codes that don't depend on it.
  * Mirrors go/tools/common.go isRetryableCode.
  */
 export function isRetryableCode(code: string, httpStatus = 0): boolean {
@@ -176,9 +181,11 @@ export function isRetryableCode(code: string, httpStatus = 0): boolean {
     case ErrorCode.TooManyJobs:
     case ErrorCode.TransportError:
     case ErrorCode.StreamError:
+    case ErrorCode.FairUseIngestStopped:
+    case ErrorCode.FairUseSearchThrottled:
       return true;
     case ErrorCode.UpstreamError:
-      return httpStatus >= 500;
+      return httpStatus >= 500 || httpStatus === 429;
     default:
       return false;
   }
@@ -277,14 +284,7 @@ export function interpretAuthError(
 
   const src = tokenSource(tokenArg);
 
-  if (statusCode === 402) {
-    return {
-      message:
-        `${operation}: credits exceeded (HTTP 402). The account associated with the token provided via ${src} has no remaining credits. ` +
-        `Visit ${consoleUrl()} to check your usage and upgrade your plan.`,
-      code: ErrorCode.PaymentRequired,
-    };
-  }
+  if (statusCode === 402) return interpretPaymentRequired(src, body, operation);
 
   if (statusCode === 401) {
     return {
@@ -403,6 +403,12 @@ export function interpretTooManyJobs(
     // non-JSON body (e.g. legacy plaintext) — handled below
   }
 
+  // A 429 whose reason names something else (fair use, or a reason added later)
+  // is not job capacity; interpretFairUse and interpretUnknownTooManyRequests
+  // handle it.
+  if (statusCode === 429 && reason !== undefined && reason !== "" && reason !== "too_many_jobs") {
+    return { ok: false, message: "", retryAfterSeconds: 0 };
+  }
   const isCapacity =
     statusCode === 429 || reason === "too_many_jobs" || code === "too_many_jobs" || text === "too many jobs";
   if (!isCapacity) {
@@ -420,6 +426,178 @@ export function interpretTooManyJobs(
 
   return { ok: true, message, retryAfterSeconds };
 }
+
+// ---- Reason-based refusals (402 / 429 / 503) ------------------------------
+// Mirrors go/tools/common.go. The `reason` field is the discriminator; the
+// status code alone never is, because one status carries several remedies.
+// The new messages echo no upstream text: fixed wording, the HTTP status, a
+// reason only when it is a plain identifier, and the retry delay.
+
+interface Refusal {
+  reason: string;
+  orgaId: string;
+  retryAfterSeconds: number;
+}
+
+function parseRefusal(body: Uint8Array): Refusal {
+  const out: Refusal = { reason: "", orgaId: "", retryAfterSeconds: 0 };
+  try {
+    const p = JSON.parse(new TextDecoder("utf-8").decode(body)) as Record<string, unknown>;
+    if (p && typeof p === "object" && !Array.isArray(p)) {
+      if (typeof p.reason === "string") out.reason = p.reason;
+      if (typeof p.orga_id === "string") out.orgaId = p.orga_id;
+      if (typeof p.retry_after_seconds === "number" && Number.isFinite(p.retry_after_seconds)) {
+        out.retryAfterSeconds = p.retry_after_seconds;
+      }
+    }
+  } catch {
+    // non-JSON body: no reason
+  }
+  return out;
+}
+
+const REASON_RE = /^[a-z0-9_]{1,64}$/;
+const ORGA_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
+
+/** The reason only when it is a plain identifier, else "none given". */
+export function publicReason(r: string): string {
+  return REASON_RE.test(r) ? r : "none given";
+}
+
+export const DEFAULT_RETRY_AFTER = 5;
+
+function retryHint(r: Refusal): number {
+  return r.retryAfterSeconds > 0 ? Math.floor(r.retryAfterSeconds) : DEFAULT_RETRY_AFTER;
+}
+
+function interpretPaymentRequired(src: string, body: Uint8Array, operation: string): { message: string; code: string } {
+  const e = parseRefusal(body);
+  switch (e.reason) {
+    case "quota_exceeded":
+      return {
+        message:
+          `${operation}: credits exhausted or subscription ended (HTTP 402, quota_exceeded). The payer of this project (the account behind the token provided via ${src}, or the organisation that owns the project) ` +
+          `has no credits left, or its subscription has ended. Check the payer's subscription at ${consoleUrl()} first and renew it if it ended; add credits only if an active plan uses credits and the balance is exhausted.`,
+        code: ErrorCode.PaymentRequired,
+      };
+    case "storage_cap_exceeded":
+      return {
+        message:
+          `${operation}: storage or file allowance reached (HTTP 402, storage_cap_exceeded). The plan covering this project cannot hold more documents or pages ` +
+          `(this also applies when no subscription covers the project). Adding credits does not help. ` +
+          `Delete documents you no longer need, move to a larger plan, or, if no subscription covers the project, subscribe, at ${consoleUrl()}.`,
+        code: ErrorCode.StorageCapExceeded,
+      };
+    case "orga_subscription_required": {
+      const who =
+        "The organisation that owns this project" + (ORGA_ID_RE.test(e.orgaId) ? ` (orga_id ${e.orgaId})` : "");
+      return {
+        message:
+          `${operation}: organisation subscription required (HTTP 402, orga_subscription_required). ${who} has no active subscription of its own. ` +
+          `Buying credits does not help. An organisation admin needs to subscribe the organisation at ${consoleUrl()}.`,
+        code: ErrorCode.OrgaSubscriptionRequired,
+      };
+    }
+  }
+  return {
+    message:
+      `${operation}: payment required (HTTP 402, reason: ${publicReason(e.reason)}). The request was refused for billing reasons. ` +
+      `Check usage and plan at ${consoleUrl()}.`,
+    code: ErrorCode.PaymentRequired,
+  };
+}
+
+/** A 429 with a fair-use reason, or undefined for any other response. */
+export function interpretFairUse(statusCode: number, body: Uint8Array, operation: string): GrillError | undefined {
+  if (statusCode !== 429) return undefined;
+  const e = parseRefusal(body);
+  const retry = retryHint(e);
+  switch (e.reason) {
+    case "fair_use_ingest_stopped":
+      return makeGrillError(
+        ErrorCode.FairUseIngestStopped,
+        `${operation}: ingest paused by fair use (HTTP 429, fair_use_ingest_stopped). The document was NOT ingested. ` +
+          `This is not a job-capacity problem: polling grill_jobs_status does not help. ` +
+          `Ingest resumes when the account's fair-use level recovers, at the latest when the plan's period refills. ` +
+          `Tell the user, do not retry in a loop, and retry the same ingest no sooner than ~${retry}s. Searching still works.`,
+        { retryAfterSeconds: retry },
+      );
+    case "fair_use_search_throttled":
+      return makeGrillError(
+        ErrorCode.FairUseSearchThrottled,
+        `${operation}: search throttled by fair use (HTTP 429, fair_use_search_throttled). The search did NOT fail permanently: ` +
+          `the account exceeded the search pace of its fair-use level. Tell the user it was throttled, wait ~${retry}s, then retry the same search.`,
+        { retryAfterSeconds: retry },
+      );
+  }
+  return undefined;
+}
+
+/** A 429 with a reason this server does not know: generic, retryable. */
+export function interpretUnknownTooManyRequests(
+  statusCode: number,
+  body: Uint8Array,
+  operation: string,
+): GrillError | undefined {
+  if (statusCode !== 429) return undefined;
+  const e = parseRefusal(body);
+  const retry = retryHint(e);
+  return makeGrillError(
+    ErrorCode.UpstreamError,
+    `${operation}: too many requests (HTTP 429, reason: ${publicReason(e.reason)}). Wait ~${retry}s, then retry.`,
+    { httpStatus: 429, retryAfterSeconds: retry },
+  );
+}
+
+/** A 503 on ingest: retryable, outcome unknown. */
+export function ingestUnavailable(statusCode: number, body: Uint8Array, operation: string): GrillError | undefined {
+  if (statusCode !== 503) return undefined;
+  const retry = retryHint(parseRefusal(body));
+  return makeGrillError(
+    ErrorCode.UpstreamError,
+    `${operation}: temporarily unavailable (HTTP 503). The request was not accepted or its outcome is unknown. This is transient: ` +
+      `the document may already be indexed if the response was lost after acceptance. Check the ORIGINAL project with the same credentials via grill_docs_list (a refused ingest has no job_id); if you can confirm a matching document there, use it and do not ingest again. Only if it is absent, or you cannot tell, retry after the full ~${retry}s. Re-ingesting is safe because identical content is deduplicated, but a dedup hit can still use conversion credits.`,
+    { httpStatus: 503, retryAfterSeconds: retry },
+  );
+}
+
+/**
+ * The one place that turns a non-success ingest answer into a classified error,
+ * shared by every ingest route (single, sync, batch). Order matters: fair-use
+ * reasons before the job-capacity check (which treats a reasonless 429 as
+ * capacity), the unknown-reason 429 after it.
+ */
+export function classifyIngestRefusal(status: number, body: Uint8Array, operation: string): GrillError | undefined {
+  const fair = interpretFairUse(status, body, operation);
+  if (fair) return fair;
+  const jobs = interpretTooManyJobs(status, body);
+  if (jobs.ok) {
+    return makeGrillError(ErrorCode.TooManyJobs, jobs.message, { retryAfterSeconds: jobs.retryAfterSeconds });
+  }
+  return interpretUnknownTooManyRequests(status, body, operation) ?? ingestUnavailable(status, body, operation);
+}
+
+// Search throttling is retried inside the tool, bounded, and only when the
+// server's hint fits the inline cap.
+export const SEARCH_THROTTLE_RETRIES = 2;
+export const SEARCH_THROTTLE_MAX_WAIT_SECONDS = 10;
+
+/** Waits ms or until the signal aborts; false when aborted. Replaceable in tests. */
+export const throttle = {
+  sleep: (ms: number, signal?: AbortSignal): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (signal?.aborted) return resolve(false);
+      const t = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(true);
+      }, ms);
+      const onAbort = (): void => {
+        clearTimeout(t);
+        resolve(false);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    }),
+};
 
 // Optional `text` override: callers whose structuredContent contains large
 // payloads (e.g. base64 image data URIs) can supply a slim text view rather

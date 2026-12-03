@@ -17,7 +17,7 @@
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit --project tsconfig.test.json",
-    "smoke": "npm run build && tsx test/smoke.ts",
+    "smoke": "npm run build && tsx test/smoke.ts && tsx test/refusals.ts",
     "prepublishOnly": "npm run build"
   },
   "engines": {

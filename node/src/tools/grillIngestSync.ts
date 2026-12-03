@@ -6,7 +6,7 @@ import {
   getToken,
   interpretAuthError,
   interpretProjectConflict,
-  interpretTooManyJobs,
+  classifyIngestRefusal,
   makeGrillError,
   projectIDSource,
   successResult,
@@ -16,7 +16,7 @@ import {
 import { GrillClient, parseJob } from "../client/grillClient.js";
 import { resolveIngestPayload } from "../client/ingestPayload.js";
 import { encodeIngestMeta, type IngestHeaders } from "../client/ingestAttributes.js";
-import { lastGrillOutcome, streamJobStatus, type JobStatusFull } from "../client/statusStream.js";
+import { jobFailureMessage, lastGrillOutcome, streamJobStatus, type JobStatusFull } from "../client/statusStream.js";
 import { resolveScope, scopeFields } from "../scope.js";
 
 export async function grillIngestSync(
@@ -66,12 +66,8 @@ export async function grillIngestSync(
 
   const authErr = interpretAuthError(args.token, ingestRes.status, ingestRes.body, "grill ingest");
   if (authErr) return codedError(authErr.code, authErr.message);
-  const throttle = interpretTooManyJobs(ingestRes.status, ingestRes.body);
-  if (throttle.ok) {
-    return toolError(
-      makeGrillError(ErrorCode.TooManyJobs, throttle.message, { retryAfterSeconds: throttle.retryAfterSeconds }),
-    );
-  }
+  const refusal = classifyIngestRefusal(ingestRes.status, ingestRes.body, "grill ingest");
+  if (refusal) return toolError(refusal);
   const conflict = interpretProjectConflict(ingestRes.status, ingestRes.body, "grill ingest");
   if (conflict) return codedError(ErrorCode.InvalidInput, conflict.message);
   if (ingestRes.status !== 201) {
@@ -115,8 +111,7 @@ export async function grillIngestSync(
   if (events.length > 0) {
     const last = events[events.length - 1]!;
     if (last.status === "failed") {
-      const message = last.error ? `job failed: ${last.error}` : "job failed";
-      return toolError(makeGrillError(ErrorCode.JobFailed, message), { job_id: job.job_id, events });
+      return toolError(makeGrillError(ErrorCode.JobFailed, jobFailureMessage(last)), { job_id: job.job_id, events });
     }
   }
 

@@ -5,6 +5,12 @@ import {
   getProjectID,
   getToken,
   interpretAuthError,
+  interpretFairUse,
+  interpretUnknownTooManyRequests,
+  SEARCH_THROTTLE_MAX_WAIT_SECONDS,
+  SEARCH_THROTTLE_RETRIES,
+  throttle,
+  toolError,
   interpretProjectConflict,
   projectIDSource,
   successResult,
@@ -66,14 +72,36 @@ export async function grillSearch(
   const body = buildBody(args, docFilter !== "");
 
   let res;
-  try {
-    res = await client.doJSON("POST", path, body);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return codedError(ErrorCode.TransportError, msg);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await client.doJSON("POST", path, body);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return codedError(ErrorCode.TransportError, msg);
+    }
+    // Retry a fair-use throttle inline only when the server's hint fits the
+    // inline cap, waiting exactly that long: a retry inside the hinted window is
+    // wasted. A longer hint is returned at once with the full delay. Seconds are
+    // checked as finite numbers before any conversion to milliseconds.
+    const fair = interpretFairUse(res.status, res.body, "grill search");
+    if (
+      fair &&
+      attempt < SEARCH_THROTTLE_RETRIES &&
+      typeof fair.retry_after_seconds === "number" &&
+      Number.isFinite(fair.retry_after_seconds) &&
+      fair.retry_after_seconds > 0 &&
+      fair.retry_after_seconds <= SEARCH_THROTTLE_MAX_WAIT_SECONDS
+    ) {
+      if (await throttle.sleep(fair.retry_after_seconds * 1000, _ctx.signal)) continue;
+    }
+    break;
   }
   const authErr = interpretAuthError(args.token, res.status, res.body, "grill search");
   if (authErr) return codedError(authErr.code, authErr.message);
+  const fairUse = interpretFairUse(res.status, res.body, "grill search");
+  if (fairUse) return toolError(fairUse);
+  const unknown429 = interpretUnknownTooManyRequests(res.status, res.body, "grill search");
+  if (unknown429) return toolError(unknown429);
   const conflict = interpretProjectConflict(res.status, res.body, "grill search");
   if (conflict) return codedError(ErrorCode.InvalidInput, conflict.message);
   if (res.status !== 200) {
