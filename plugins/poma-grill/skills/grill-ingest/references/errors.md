@@ -15,7 +15,7 @@ Every grill tool returns an error envelope alongside its normal output:
 
 ## Retryable
 
-Retry the identical call after `retry_after_seconds` (the tools always set it, 5s when the API sent none), except where a row below says otherwise: an ingest 503 can have been accepted, so check the project first.
+Retry the identical call after `retry_after_seconds` (set for too_many_jobs, fair_use_* and 429/503 refusals, 5s when the API sent none; absent for other 5xx, transport_error and stream_error, where you back off yourself), except where a row below says otherwise: an ingest 503 can have been accepted, so check the project first.
 
 | Code | Meaning | What to do |
 |---|---|---|
