@@ -240,6 +240,38 @@ async function main(): Promise<void> {
     check("batch keeps j1 when a later item has a nested error body", b.submitted_count === 1 && b.quota_exceeded_count === 1, JSON.stringify(b).slice(0, 200));
   }
 
+  // ---- review follow-up gaps ---------------------------------------------
+  for (const [name, body, code, after, has] of [
+    ["reason null reads as capacity", `{"code":429,"reason":null,"error":"cap"}`, "too_many_jobs", 5, "Server: cap"],
+    ["numeric reason reads as capacity", `{"reason":5}`, "too_many_jobs", 5, ""],
+    ["empty error falls back to message", `{"error":"","message":"m-text"}`, "too_many_jobs", 5, "Server: m-text"],
+    ["non-string error falls back to message", `{"error":{"x":1},"message":"m-text"}`, "too_many_jobs", 5, "Server: m-text"],
+    ["fractional hint is absent", `{"reason":"too_many_jobs","retry_after_seconds":2.7}`, "too_many_jobs", 5, ""],
+    ["huge hint is absent", `{"reason":"too_many_jobs","retry_after_seconds":1e30}`, "too_many_jobs", 5, ""],
+    ["infinite hint is absent", `{"reason":"too_many_jobs","retry_after_seconds":1e999}`, "too_many_jobs", 5, ""],
+  ] as const) {
+    handler = () => ({ status: 429, body });
+    const r = sc(await grillIngest({ token: "tok", file_path: file }, ctx));
+    check(`429 ${name}`, r.code === code && r.retry_after_seconds === after && r.retryable === true && !String(r.error).includes("Infinity") && String(r.error).includes(has), JSON.stringify(r));
+  }
+  handler = () => ({ status: 200, body: "null" });
+  {
+    const r = sc(await grillSearch({ token: "tok", query: "q" }, ctx));
+    check("search 200 null body is a parse error, not a throw", r.code === "parse_error", JSON.stringify(r));
+  }
+  handler = () => ({ status: 403, body: `<html>${LEAK}</html>` });
+  {
+    const r = sc(await grillProjects({ token: "tok" }, ctx));
+    check("403 html is not echoed", r.code === "forbidden" && !String(r.error).includes(LEAK), JSON.stringify(r));
+  }
+  handler = (url) => (url.includes("/ingest") ? { status: 201, body: `<html>${LEAK}</html>` } : { status: 200, body: "[]" });
+  {
+    const r = sc(await grillIngest({ token: "tok", file_path: file }, ctx));
+    check("ingest parse error does not echo the body", r.code === "parse_error" && !String(r.error).includes(LEAK), JSON.stringify(r));
+    const b2 = sc(await grillIngestBatch({ token: "tok", file_paths: [file] }, ctx));
+    check("batch parse error does not echo the body", !JSON.stringify(b2).includes(LEAK), JSON.stringify(b2).slice(0, 200));
+  }
+
   // ---- legacy 402 and orga_access_unavailable ---------------------------
   for (const [name, body] of [["string code", `{"code":"quota_exceeded"}`], ["plaintext", "quota exceeded"]] as const) {
     handler = () => ({ status: 402, body });

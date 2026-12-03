@@ -346,10 +346,11 @@ func interpretAuthError(ctx context.Context, inputToken string, statusCode int, 
 		return "", ""
 	}
 
-	return fmt.Sprintf(
-		"%s: forbidden (HTTP 403). The token provided via %s was rejected. Response: %s",
-		operation, src, bodyStr,
-	), CodeForbidden
+	msg = fmt.Sprintf("%s: forbidden (HTTP 403). The token provided via %s was rejected.", operation, src)
+	if detail := upstreamDetail(body); detail != "" {
+		msg += " Server: " + detail
+	}
+	return msg, CodeForbidden
 }
 
 // interpretTooManyJobs recognises the job-capacity backpressure signal and, when
@@ -664,6 +665,15 @@ func sanitizeEcho(text string) string {
 // carries one, bounded and cleaned. A body that is not such JSON (a proxy page,
 // plaintext) is never echoed.
 func upstreamHTTPMessage(operation string, status int, body []byte) string {
+	if detail := upstreamDetail(body); detail != "" {
+		return fmt.Sprintf("%s: HTTP %d: %s", operation, status, detail)
+	}
+	return fmt.Sprintf("%s: HTTP %d", operation, status)
+}
+
+// upstreamDetail is the body's own `error` (else `message`) string, cleaned and
+// bounded; "" for any other body (proxy page, plaintext, nested object).
+func upstreamDetail(body []byte) string {
 	var e struct {
 		Error   string `json:"error"`
 		Message string `json:"message"`
@@ -673,10 +683,7 @@ func upstreamHTTPMessage(operation string, status int, body []byte) string {
 	if detail == "" {
 		detail = e.Message
 	}
-	if detail = sanitizeEcho(detail); detail != "" {
-		return fmt.Sprintf("%s: HTTP %d: %s", operation, status, detail)
-	}
-	return fmt.Sprintf("%s: HTTP %d", operation, status)
+	return sanitizeEcho(detail)
 }
 
 // legacyQuotaExceeded recognises the pre-reason shapes of a credit shortfall: a

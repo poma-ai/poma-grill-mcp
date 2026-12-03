@@ -84,6 +84,9 @@ export async function grillAttributes(
     const msg = err instanceof Error ? err.message : String(err);
     return codedError(ErrorCode.ParseError, `grill attributes: parse response: ${msg}`, { extra: { attributes: [] } });
   }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return codedError(ErrorCode.ParseError, "grill attributes: parse response: not a JSON object", { extra: { attributes: [] } });
+  }
 
   const attributes = parseAttributes(parsed.attributes);
   const maxNames = typeof parsed.max_names === "number" ? parsed.max_names : 0;

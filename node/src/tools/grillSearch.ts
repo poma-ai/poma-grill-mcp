@@ -119,6 +119,9 @@ export async function grillSearch(
     const msg = err instanceof Error ? err.message : String(err);
     return codedError(ErrorCode.ParseError, `grill search: parse response: ${msg}`);
   }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return codedError(ErrorCode.ParseError, "grill search: parse response: not a JSON object");
+  }
 
   // Surface return_assets figures/tables (keyed by doc_id; images are base64
   // data URIs) when present. Treat null and absent identically (omit), so the

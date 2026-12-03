@@ -352,7 +352,7 @@ export function interpretAuthError(
   }
 
   return {
-    message: `${operation}: forbidden (HTTP 403). The token provided via ${src} was rejected. Response: ${text}`,
+    message: `${operation}: forbidden (HTTP 403). The token provided via ${src} was rejected.${forbiddenDetail(text)}`,
     code: ErrorCode.Forbidden,
   };
 }
@@ -392,11 +392,13 @@ export function interpretTooManyJobs(
       retry_after_seconds?: number;
     };
     code = parsed.code;
-    reason = parsed.reason;
-    // The migrated envelope renames the human field message→error; prefer error
-    // so the LLM detail stays populated across the rename.
-    serverMessage = parsed.error ?? parsed.message;
-    if (typeof parsed.retry_after_seconds === "number") {
+    // A non-string reason (null, number) counts as absent, as in the Go variant.
+    reason = typeof parsed.reason === "string" ? parsed.reason : undefined;
+    // The migrated envelope renames the human field message→error; prefer a
+    // non-empty string error, else message, so the detail survives the rename.
+    serverMessage = [parsed.error, parsed.message].find((v): v is string => typeof v === "string" && v !== "");
+    // Whole seconds only (Go decodes an int and treats anything else as absent).
+    if (typeof parsed.retry_after_seconds === "number" && Number.isSafeInteger(parsed.retry_after_seconds)) {
       retryAfterSeconds = parsed.retry_after_seconds;
     }
   } catch {
@@ -449,7 +451,7 @@ function parseRefusal(body: Uint8Array): Refusal {
     if (p && typeof p === "object" && !Array.isArray(p)) {
       if (typeof p.reason === "string") out.reason = p.reason;
       if (typeof p.orga_id === "string") out.orgaId = p.orga_id;
-      if (typeof p.retry_after_seconds === "number" && Number.isFinite(p.retry_after_seconds)) {
+      if (typeof p.retry_after_seconds === "number" && Number.isSafeInteger(p.retry_after_seconds)) {
         out.retryAfterSeconds = p.retry_after_seconds;
       }
     }
@@ -521,6 +523,13 @@ export function sanitizeEcho(text: string): string {
   return chars.length > ECHO_MAX ? chars.slice(0, ECHO_MAX).join("") + "..." : clean;
 }
 
+/** " Server: <error or message>" from a JSON body, else "": a proxy page or plaintext is never echoed. */
+function forbiddenDetail(text: string): string {
+  const m = upstreamHTTPMessage("", 0, text);
+  const i = m.indexOf("HTTP 0: ");
+  return i >= 0 ? ` Server: ${m.slice(i + 8)}` : "";
+}
+
 /**
  * The text of a generic non-success answer: the status plus the body's own
  * `error` (or `message`) field when the body is JSON that carries one, bounded
@@ -532,7 +541,7 @@ export function upstreamHTTPMessage(operation: string, status: number, body: Uin
   try {
     const p = JSON.parse(raw) as Record<string, unknown>;
     if (p && typeof p === "object" && !Array.isArray(p)) {
-      const t = typeof p.error === "string" && p.error !== "" ? p.error : typeof p.message === "string" ? p.message : "";
+      const t = [p.error, p.message].find((v): v is string => typeof v === "string" && v !== "") ?? "";
       detail = sanitizeEcho(t);
     }
   } catch {

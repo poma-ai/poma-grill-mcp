@@ -229,7 +229,7 @@ func grillIngestWithWait(ctx context.Context, req *mcp.CallToolRequest, input Gr
 
 	j, err := client.ParseJob(body)
 	if err != nil || j.JobID == "" {
-		return errResult(), GrillIngestOutput{GrillError: errOut(CodeParseError, "grill ingest: could not parse job_id from response: %s", string(body))}, nil
+		return errResult(), GrillIngestOutput{GrillError: errOut(CodeParseError, "grill ingest: could not parse job_id from response")}, nil
 	}
 	slog.Info("grill ingest job_id", "job_id", j.JobID)
 
@@ -1126,7 +1126,7 @@ func GrillIngestBatch(ctx context.Context, _ *mcp.CallToolRequest, input GrillIn
 			}
 			if st == http.StatusForbidden {
 				// interpretAuthError returned "" — legacy quota/capacity 403 (older API), not auth.
-				results[i] = GrillIngestBatchResult{FilePath: fp, GrillError: GrillError{Error: fmt.Sprintf("quota exceeded: %s", string(body)), Code: CodeTooManyJobs, Retryable: isRetryableCode(CodeTooManyJobs, 0)}, QuotaExceed: true}
+				results[i] = GrillIngestBatchResult{FilePath: fp, GrillError: GrillError{Error: "quota exceeded (HTTP 403)", Code: CodeTooManyJobs, Retryable: isRetryableCode(CodeTooManyJobs, 0)}, QuotaExceed: true}
 				return
 			}
 			if st != http.StatusCreated {
@@ -1136,7 +1136,7 @@ func GrillIngestBatch(ctx context.Context, _ *mcp.CallToolRequest, input GrillIn
 
 			j, err := client.ParseJob(body)
 			if err != nil || j.JobID == "" {
-				results[i] = GrillIngestBatchResult{FilePath: fp, GrillError: errOut(CodeParseError, "could not parse job_id: %s", string(body))}
+				results[i] = GrillIngestBatchResult{FilePath: fp, GrillError: errOut(CodeParseError, "could not parse job_id from response")}
 				return
 			}
 
@@ -1482,7 +1482,7 @@ func GrillProjects(ctx context.Context, _ *mcp.CallToolRequest, input GrillProje
 	if projectKey {
 		var p grillProject
 		if err := json.Unmarshal(body, &p); err != nil || (p.ProjectID == "" && p.ID == "") {
-			return errResult(), GrillProjectsOutput{GrillError: errOut(CodeParseError, "grill projects: parse /projects/info response: %s", string(body))}, nil
+			return errResult(), GrillProjectsOutput{GrillError: errOut(CodeParseError, "grill projects: unexpected /projects/info response")}, nil
 		}
 		// The key binds one project; honour a product filter the same way the
 		// listing endpoint would.

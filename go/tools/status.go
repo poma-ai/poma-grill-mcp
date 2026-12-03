@@ -62,7 +62,16 @@ func (s *jobStatusFull) UnmarshalJSON(b []byte) error {
 	}
 	*s = jobStatusFull(raw.alias)
 	s.Grill = parseGrillOutcome(raw.Grill)
-	s.detailFairUse = strings.Contains(strings.ToLower(string(raw.Detail)), fairUseMarker)
+	// Re-encode the decoded value so a JSON unicode escape (\u0066air use...)
+	// cannot hide the marker from the byte scan.
+	detail := string(raw.Detail)
+	var dv any
+	if json.Unmarshal(raw.Detail, &dv) == nil {
+		if enc, err := json.Marshal(dv); err == nil {
+			detail = string(enc)
+		}
+	}
+	s.detailFairUse = strings.Contains(strings.ToLower(detail), fairUseMarker)
 	return nil
 }
 
