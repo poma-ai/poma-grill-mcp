@@ -52,7 +52,7 @@ export async function grillProjects(
     if (projectKey) {
       const info = parsed as ProjectInfo & { project_id?: string };
       if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed) || (typeof info.id !== "string" && typeof info.project_id !== "string")) {
-        return codedError(ErrorCode.ParseError, `grill projects: parse /projects/info response: ${text}`);
+        return codedError(ErrorCode.ParseError, "grill projects: unexpected /projects/info response");
       }
       if (typeof info.id !== "string") info.id = info.project_id ?? "";
       // The key binds one project; honour a product filter the same way the listing would.
@@ -67,7 +67,7 @@ export async function grillProjects(
     ) {
       projects = (parsed as Record<string, unknown>).projects as ProjectInfo[];
     } else {
-      return codedError(ErrorCode.ParseError, `grill projects: unexpected response shape: ${text}`);
+      return codedError(ErrorCode.ParseError, "grill projects: unexpected response shape");
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

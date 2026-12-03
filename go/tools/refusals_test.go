@@ -293,6 +293,7 @@ func TestStatusDetailShapes(t *testing.T) {
 		{name: "error text unrelated, marker only in detail", detail: `"fair use: ingest paused"`, errText: "429 Too Many Requests", wantPaused: true},
 		{name: "marker after 400 chars of other fields", detail: `{"a":"` + strings.Repeat("y", 400) + `","message":"fair use: ingest paused"}`, wantPaused: true},
 		{name: "long unrelated object", detail: `{"x":"` + strings.Repeat("y", 400) + `"}`},
+		{name: "marker hidden by unicode escape", detail: `"\u0066air use: ingest paused"`, wantPaused: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -537,5 +538,28 @@ func TestOrgaAccessUnavailable503(t *testing.T) {
 	g, ok := ingestUnavailable(503, []byte(`{"reason":"orga_access_unavailable"}`), "op")
 	if !ok || !g.Retryable || g.RetryAfterSeconds != 5 || !strings.Contains(g.Error, "NOT ingested") || !strings.Contains(g.Error, "HTTP 503") || strings.Contains(g.Error, "outcome is unknown") {
 		t.Errorf("%+v", g)
+	}
+}
+
+// A 403 that is not capacity, and a 2xx whose body is not the expected shape,
+// must not relay the raw body (a proxy page or internal text).
+func TestForbiddenAndParseErrorsDoNotEchoBody(t *testing.T) {
+	const leak = "internal-host.corp.example"
+	page := []byte("<html>" + leak + "</html>")
+	if m, code := interpretAuthError(context.Background(), "tok", http.StatusForbidden, page, "op"); code != CodeForbidden || strings.Contains(m, leak) || strings.Contains(m, "Server:") {
+		t.Errorf("403 html echoed: %q", m)
+	}
+	if m, _ := interpretAuthError(context.Background(), "tok", http.StatusForbidden, []byte(`{"error":"no access\n"}`), "op"); !strings.Contains(m, "Server: no access") || strings.Contains(m, "\n") {
+		t.Errorf("403 json error not echoed cleanly: %q", m)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write(page)
+	}))
+	defer srv.Close()
+	t.Setenv("POMA_API_BASE_URL", srv.URL)
+	_, o, _ := GrillIngest(context.Background(), nil, GrillIngestInput{Token: "tok", URL: "https://example.com/a.pdf"})
+	if o.Code != CodeParseError || strings.Contains(o.Error, leak) {
+		t.Errorf("ingest parse error echoed: %+v", o.GrillError)
 	}
 }

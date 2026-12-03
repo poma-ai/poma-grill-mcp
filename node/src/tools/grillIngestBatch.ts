@@ -121,8 +121,7 @@ export async function grillIngestBatch(
           }
           if (res.status === 403) {
             // interpretAuthError returned undefined — legacy quota/capacity 403 (older API), not auth.
-            const bodyText = new TextDecoder("utf-8").decode(res.body);
-            const ge = makeGrillError(ErrorCode.TooManyJobs, `quota exceeded: ${bodyText}`);
+            const ge = makeGrillError(ErrorCode.TooManyJobs, "quota exceeded (HTTP 403)");
             results[i] = { file_path: fp, ...grillErrorFields(ge), quota_exceed: true };
             continue;
           }
@@ -135,8 +134,7 @@ export async function grillIngestBatch(
           }
           const job = parseJob(res.body);
           if (!job) {
-            const text = new TextDecoder("utf-8").decode(res.body);
-            const ge = makeGrillError(ErrorCode.ParseError, `could not parse job_id: ${text}`);
+            const ge = makeGrillError(ErrorCode.ParseError, "could not parse job_id from response");
             results[i] = { file_path: fp, ...grillErrorFields(ge) };
             continue;
           }

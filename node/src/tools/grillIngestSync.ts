@@ -78,8 +78,7 @@ export async function grillIngestSync(
   }
   const job = parseJob(ingestRes.body);
   if (!job) {
-    const text = new TextDecoder("utf-8").decode(ingestRes.body);
-    return codedError(ErrorCode.ParseError, `grill ingest: could not parse job_id from response: ${text}`);
+    return codedError(ErrorCode.ParseError, "grill ingest: could not parse job_id from response");
   }
 
   const events: JobStatusFull[] = [];
