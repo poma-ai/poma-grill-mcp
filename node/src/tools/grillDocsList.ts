@@ -12,6 +12,7 @@ import {
   successResult,
   toolError,
   type ToolContext,
+  upstreamHTTPMessage,
 } from "../common.js";
 import { GrillClient } from "../client/grillClient.js";
 import { resolveScope, scopeFields } from "../scope.js";
@@ -116,7 +117,7 @@ export async function grillDocsList(
     const text = new TextDecoder("utf-8").decode(res.body);
     if (res.status !== 200) {
       return {
-        err: makeGrillError(ErrorCode.UpstreamError, `grill docs list: HTTP ${res.status}: ${text}`, {
+        err: makeGrillError(ErrorCode.UpstreamError, upstreamHTTPMessage("grill docs list", res.status, res.body), {
           httpStatus: res.status,
         }),
         auth: false,

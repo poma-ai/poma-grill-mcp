@@ -6,12 +6,13 @@ import {
   getToken,
   interpretAuthError,
   interpretProjectConflict,
-  interpretTooManyJobs,
+  classifyIngestRefusal,
   makeGrillError,
   projectIDSource,
   successResult,
   toolError,
   type ToolContext,
+  upstreamHTTPMessage,
 } from "../common.js";
 import { GrillClient, parseJob } from "../client/grillClient.js";
 import { resolveIngestPayload } from "../client/ingestPayload.js";
@@ -65,17 +66,12 @@ export async function grillIngest(
 
   const authErr = interpretAuthError(args.token, res.status, res.body, "grill ingest");
   if (authErr) return codedError(authErr.code, authErr.message);
-  const throttle = interpretTooManyJobs(res.status, res.body);
-  if (throttle.ok) {
-    return toolError(
-      makeGrillError(ErrorCode.TooManyJobs, throttle.message, { retryAfterSeconds: throttle.retryAfterSeconds }),
-    );
-  }
+  const refusal = classifyIngestRefusal(res.status, res.body, "grill ingest");
+  if (refusal) return toolError(refusal);
   const conflict = interpretProjectConflict(res.status, res.body, "grill ingest");
   if (conflict) return codedError(ErrorCode.InvalidInput, conflict.message);
   if (res.status !== 201) {
-    const text = new TextDecoder("utf-8").decode(res.body);
-    return codedError(ErrorCode.UpstreamError, `grill ingest: HTTP ${res.status}: ${text}`, { httpStatus: res.status });
+    return codedError(ErrorCode.UpstreamError, upstreamHTTPMessage("grill ingest", res.status, res.body), { httpStatus: res.status });
   }
   const job = parseJob(res.body);
   if (!job) {

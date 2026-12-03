@@ -7,12 +7,13 @@ import {
   grillErrorFields,
   interpretAuthError,
   interpretProjectConflict,
-  interpretTooManyJobs,
+  classifyIngestRefusal,
   makeGrillError,
   projectIDSource,
   successResult,
   toolError,
   type ToolContext,
+  upstreamHTTPMessage,
 } from "../common.js";
 import { GrillClient, parseJob } from "../client/grillClient.js";
 import { resolveIngestPayload } from "../client/ingestPayload.js";
@@ -101,14 +102,15 @@ export async function grillIngestBatch(
             results[i] = { file_path: fp, ...grillErrorFields(ge) };
             continue;
           }
-          const throttle = interpretTooManyJobs(res.status, res.body);
-          if (throttle.ok) {
-            // Job-capacity backpressure (HTTP 429 too_many_jobs). Transient —
-            // bucket as quota_exceed so the caller retries once slots free.
-            const ge = makeGrillError(ErrorCode.TooManyJobs, throttle.message, {
-              retryAfterSeconds: throttle.retryAfterSeconds,
-            });
-            results[i] = { file_path: fp, ...grillErrorFields(ge), quota_exceed: true };
+          const refusal = classifyIngestRefusal(res.status, res.body, "grill ingest");
+          if (refusal) {
+            // Only job-capacity backpressure is bucketed as quota_exceed so the
+            // caller retries once slots free; other refusals keep their code.
+            results[i] = {
+              file_path: fp,
+              ...grillErrorFields(refusal),
+              ...(refusal.code === ErrorCode.TooManyJobs ? { quota_exceed: true } : {}),
+            };
             continue;
           }
           const conflict = interpretProjectConflict(res.status, res.body, "grill ingest");
@@ -125,8 +127,7 @@ export async function grillIngestBatch(
             continue;
           }
           if (res.status !== 201) {
-            const text = new TextDecoder("utf-8").decode(res.body);
-            const ge = makeGrillError(ErrorCode.UpstreamError, `HTTP ${res.status}: ${text}`, {
+            const ge = makeGrillError(ErrorCode.UpstreamError, upstreamHTTPMessage("grill ingest", res.status, res.body), {
               httpStatus: res.status,
             });
             results[i] = { file_path: fp, ...grillErrorFields(ge) };

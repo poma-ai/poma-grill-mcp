@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,10 +16,13 @@ import (
 
 // jobStatusFull is the full SSE event payload from the status server, including fields the client library does not expose.
 type jobStatusFull struct {
-	IsTerminal bool             `json:"is_terminal"`
-	Status     string           `json:"status"`
-	Error      string           `json:"error,omitempty"`
-	Grill      *jobGrillOutcome `json:"grill,omitempty"`
+	IsTerminal bool   `json:"is_terminal"`
+	Status     string `json:"status"`
+	Error      string `json:"error,omitempty"`
+	// detailFairUse is set when the raw `detail` value (any shape) carries the
+	// fair-use pause marker. The detail text itself is never kept or echoed.
+	detailFairUse bool
+	Grill         *jobGrillOutcome `json:"grill,omitempty"`
 }
 
 // jobGrillOutcome is the optional `grill` object the gateway attaches to a job
@@ -51,13 +54,15 @@ func (s *jobStatusFull) UnmarshalJSON(b []byte) error {
 	type alias jobStatusFull
 	var raw struct {
 		alias
-		Grill json.RawMessage `json:"grill"`
+		Grill  json.RawMessage `json:"grill"`
+		Detail json.RawMessage `json:"detail"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
 	}
 	*s = jobStatusFull(raw.alias)
 	s.Grill = parseGrillOutcome(raw.Grill)
+	s.detailFairUse = strings.Contains(strings.ToLower(string(raw.Detail)), fairUseMarker)
 	return nil
 }
 
@@ -150,7 +155,7 @@ func streamJobStatus(ctx context.Context, c *client.Client, jobID, statusBaseURL
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("status stream: HTTP %d: %s", resp.StatusCode, string(body))
+		return errors.New(upstreamHTTPMessage("status stream", resp.StatusCode, body))
 	}
 	scanner := bufio.NewScanner(resp.Body)
 	var eventType, data string
@@ -209,7 +214,7 @@ func peekJobStatus(ctx context.Context, c *client.Client, jobID string) (*jobSta
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return nil, resp.StatusCode, fmt.Errorf("job status: HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, resp.StatusCode, errors.New(upstreamHTTPMessage("job status", resp.StatusCode, body))
 	}
 	var s jobStatusFull
 	if err := json.Unmarshal(body, &s); err != nil {

@@ -1,7 +1,7 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { codedError, ErrorCode, getToken, makeGrillError, successResult, toolError, type ToolContext } from "../common.js";
 import { GrillClient } from "../client/grillClient.js";
-import { lastGrillOutcome, streamJobStatus, type JobStatusFull } from "../client/statusStream.js";
+import { jobFailureMessage, lastGrillOutcome, streamJobStatus, type JobStatusFull } from "../client/statusStream.js";
 
 export async function grillIngestResume(
   args: Record<string, unknown>,
@@ -43,8 +43,7 @@ export async function grillIngestResume(
   if (events.length > 0) {
     const last = events[events.length - 1]!;
     if (last.status === "failed") {
-      const message = last.error ? `job failed: ${last.error}` : "job failed";
-      return toolError(makeGrillError(ErrorCode.JobFailed, message), { job_id: jobID, events });
+      return toolError(makeGrillError(ErrorCode.JobFailed, jobFailureMessage(last)), { job_id: jobID, events });
     }
   }
 

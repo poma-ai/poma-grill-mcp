@@ -28,7 +28,7 @@ func TestConsoleURLInUserMessages(t *testing.T) {
 				t.Fatalf("consoleURL() = %q, want %q", got, tt.want)
 			}
 			msgs := map[string]string{}
-			msgs["402"], _ = interpretAuthError(context.Background(), "tok", http.StatusPaymentRequired, nil, "op")
+			msgs["402"], _ = interpretAuthError(context.Background(), "tok", http.StatusPaymentRequired, []byte(`{"reason":"quota_exceeded"}`), "op")
 			msgs["401"], _ = interpretAuthError(context.Background(), "tok", http.StatusUnauthorized, nil, "op")
 			msgs["403 protected"], _ = interpretAuthError(context.Background(), "tok", http.StatusForbidden, protected, "op")
 			_, out, err := GrillExplain(context.Background(), nil, GrillExplainInput{})
@@ -39,7 +39,7 @@ func TestConsoleURLInUserMessages(t *testing.T) {
 			// Exact text around the URL: every verb is %s, so a swapped Sprintf
 			// argument would still contain the URL somewhere and go vet can't see it.
 			around := map[string]string{
-				"402":           "Visit " + tt.want + " to check your usage",
+				"402":           "subscription at " + tt.want,
 				"401":           "Generate a valid API key at " + tt.want + " and set it",
 				"403 protected": "Generate one at " + tt.want + " in the project settings",
 				"explain":       "Get API key from " + tt.want + "\n",

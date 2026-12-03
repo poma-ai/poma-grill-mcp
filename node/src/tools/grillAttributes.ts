@@ -9,6 +9,7 @@ import {
   projectIDSource,
   successResult,
   type ToolContext,
+  upstreamHTTPMessage,
 } from "../common.js";
 import { GrillClient } from "../client/grillClient.js";
 import { resolveScope, scopeFields } from "../scope.js";
@@ -68,7 +69,7 @@ export async function grillAttributes(
   if (conflict) return codedError(ErrorCode.InvalidInput, conflict.message, { extra: { attributes: [] } });
   const text = new TextDecoder("utf-8").decode(res.body);
   if (res.status !== 200) {
-    let msg = `grill attributes: HTTP ${res.status}: ${text}`;
+    let msg = upstreamHTTPMessage("grill attributes", res.status, res.body);
     if (res.status === 503) {
       msg +=
         " (the project's attribute schema could not be read right now; retry later, and do not declare new attribute names until it can be read)";

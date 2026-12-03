@@ -9,7 +9,7 @@ import {
   type ToolContext,
 } from "../common.js";
 import { GrillClient } from "../client/grillClient.js";
-import { grillOutcomeFields, isTerminalGrillStatus, peekJobStatus, type JobGrillOutcome } from "../client/statusStream.js";
+import { FAIR_USE_JOB_HINT, grillOutcomeFields, isTerminalGrillStatus, jobFairUsePaused, peekJobStatus, type JobGrillOutcome } from "../client/statusStream.js";
 
 interface JobStatusResult {
   job_id: string;
@@ -76,12 +76,19 @@ export async function grillJobsStatus(
           const s = peek.status;
           const terminal = s.is_terminal || isTerminalGrillStatus(s.status);
           const grill = grillOutcomeFields(s.grill);
+          let errText = s.error ?? "";
+          if (s.status === "failed" && errText === "") errText = "job failed";
+          if (jobFairUsePaused(s)) {
+            // detail only detects the pause; its text is never echoed.
+            if (errText === "" || errText === "job failed") errText = "fair use: ingest paused";
+            errText += FAIR_USE_JOB_HINT;
+          }
           const res: JobStatusResult = {
             job_id: id,
             status: s.status,
             is_terminal: terminal,
             ...(grill ? { grill } : {}),
-            ...(s.error ? { error: s.error } : {}),
+            ...(errText !== "" ? { error: errText } : {}),
           };
           if (res.status === "failed" || (res.error && res.error !== "")) {
             // Terminal job failure (or an error surfaced on a non-terminal

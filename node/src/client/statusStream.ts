@@ -1,4 +1,4 @@
-import { apiBaseURL, statusAPIBaseURL } from "../common.js";
+import { apiBaseURL, statusAPIBaseURL, upstreamHTTPMessage } from "../common.js";
 import type { GrillClient } from "./grillClient.js";
 
 export interface JobStatusFull {
@@ -41,6 +41,45 @@ export function grillOutcomeFields(g: unknown): JobGrillOutcome | undefined {
     if (ids.length > 0) out.replaced_doc_ids = ids;
   }
   return out;
+}
+
+// The status `detail` value is an object in the API contract (a string for the
+// fair-use pause text in practice). It is never kept or echoed: the whole raw
+// value is scanned once for the fair-use pause marker, any shape, any field
+// order, case-insensitive, and then dropped from the event so its text can reach
+// neither a message nor the events[] output. Mirrors go/tools/status.go.
+const FAIR_USE_MARKER = "fair use: ingest paused";
+const fairUsePaused = new WeakSet<object>();
+
+function takeDetail(s: JobStatusFull): void {
+  const raw = (s as unknown as Record<string, unknown>).detail;
+  if (raw === undefined) return;
+  let text = "";
+  try {
+    text = JSON.stringify(raw) ?? "";
+  } catch {
+    text = "";
+  }
+  if (text.toLowerCase().includes(FAIR_USE_MARKER)) fairUsePaused.add(s);
+  delete (s as unknown as Record<string, unknown>).detail;
+}
+
+/** True when the job was stopped by the fair-use ingest pause (error text or detail). */
+export function jobFairUsePaused(s: JobStatusFull): boolean {
+  return fairUsePaused.has(s) || (typeof s.error === "string" && s.error.toLowerCase().includes(FAIR_USE_MARKER));
+}
+
+export const FAIR_USE_JOB_HINT =
+  " (ingest is paused by fair use, not a job-capacity problem: tell the user and submit a fresh ingest after the pause clears; polling again only re-reads this failed job)";
+
+/** The job_failed text for a failed status: `error` as before, detail text never. */
+export function jobFailureMessage(s: JobStatusFull): string {
+  const paused = jobFairUsePaused(s);
+  let msg = "job failed";
+  if (s.error) msg += `: ${s.error}`;
+  else if (paused) msg += ": fair use: ingest paused";
+  if (paused) msg += FAIR_USE_JOB_HINT;
+  return msg;
 }
 
 // normalizeGrill rewrites a parsed status event's grill object in place to the
@@ -98,7 +137,7 @@ export async function streamJobStatus(
   const res = await fetch(url, { method: "GET", headers, signal });
   if (!res.ok) {
     const body = await res.text();
-    throw new Error(`status stream: HTTP ${res.status}: ${body}`);
+    throw new Error(upstreamHTTPMessage("status stream", res.status, body));
   }
   if (!res.body) {
     throw new Error("status stream: empty response body");
@@ -124,7 +163,13 @@ export async function streamJobStatus(
       data = "";
       return false;
     }
+    if (parsed === null || typeof parsed !== "object") {
+      eventType = "";
+      data = "";
+      return false;
+    }
     normalizeGrill(parsed);
+    takeDetail(parsed);
     onEvent(parsed);
     eventType = "";
     data = "";
@@ -197,11 +242,15 @@ export async function peekJobStatus(client: GrillClient, jobID: string): Promise
   }
   const text = await res.text();
   if (!res.ok) {
-    return { status: null, httpStatus: res.status, error: `job status: HTTP ${res.status}: ${text}` };
+    return { status: null, httpStatus: res.status, error: upstreamHTTPMessage("job status", res.status, text) };
   }
   try {
     const status = JSON.parse(text) as JobStatusFull;
+    if (status === null || typeof status !== "object") {
+      return { status: null, httpStatus: res.status, error: "job status: unexpected response shape" };
+    }
     normalizeGrill(status);
+    takeDetail(status);
     return { status, httpStatus: res.status };
   } catch (err) {
     return { status: null, httpStatus: res.status, error: err instanceof Error ? err.message : String(err) };

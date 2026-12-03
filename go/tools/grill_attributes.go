@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net/http"
 
@@ -109,7 +108,7 @@ func GrillAttributes(ctx context.Context, _ *mcp.CallToolRequest, input GrillAtt
 		return errResult(), attributesError(errOut(CodeInvalidInput, "%s", conflict)), nil
 	}
 	if st != http.StatusOK {
-		msg := fmt.Sprintf("grill attributes: HTTP %d: %s", st, string(body))
+		msg := upstreamHTTPMessage("grill attributes", st, body)
 		if st == http.StatusServiceUnavailable {
 			msg += " (the project's attribute schema could not be read right now; retry later, and do not declare new attribute names until it can be read)"
 		}
